@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Vet, Race Tests, Fuzz Smoke & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Check formatting
+        run: |
+          test -z "$(gofmt -l .)"
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run race-enabled tests and enforce >=95% coverage
+        run: |
+          go test -count=1 -race -v -coverprofile=coverage.out ./...
+          total=$(go tool cover -func=coverage.out | awk '/^total:/ {gsub("%","",$3); print $3}')
+          echo "Total statement coverage: ${total}%"
+          awk -v c="$total" 'BEGIN { if (c+0 < 95.0) { printf "Coverage %s%% < 95.0%%\n", c; exit 1 } }'
+
+      - name: Run fuzz smoke tests
+        run: |
+          go test -run=^$ -fuzz=FuzzParseAllowedCommand -fuzztime=3s ./cmd/zz-gatekeeper
+          go test -run=^$ -fuzz=FuzzDatasetInPrefix -fuzztime=3s ./cmd/zz-gatekeeper
+          go test -run=^$ -fuzz=FuzzIsSafeReceiveOption -fuzztime=3s ./cmd/zz-gatekeeper
+          go test -run=^$ -fuzz=FuzzParseSnapshotList -fuzztime=3s ./cmd/zfs-holdd
+          go test -run=^$ -fuzz=FuzzValidateConfig -fuzztime=3s ./cmd/zfs-holdd
+
+      - name: Build static multi-arch binaries
+        if: runner.os == 'Linux'
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/zz-gatekeeper ./cmd/zfs-holdd
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/zz-gatekeeper ./cmd/zfs-holdd
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./cmd/zz-gatekeeper ./cmd/zfs-holdd

@@ -1,5 +1,7 @@
 # zz-hold — Ransomware-Proof Offsite ZFS Snapshot Gatekeeper & Root Hold Daemon
 
+[![CI](https://github.com/dnoe/zz-hold/actions/workflows/ci.yml/badge.svg)](https://github.com/dnoe/zz-hold/actions/workflows/ci.yml)
+
 Zero-dependency Go toolkit separating **unprivileged SSH `zfs receive` access** from **`root`-owned `zfs hold` snapshot immutability**.
 
 ## Why this exists
