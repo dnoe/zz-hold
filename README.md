@@ -11,8 +11,8 @@ Standard `zfs send | ssh backup@remote zfs recv ...` setups grant the SSH push k
 1. **`zz-gatekeeper`** — An SSH `command="..."` forced-command wrapper for unprivileged backup users.
    - Parses `SSH_ORIGINAL_COMMAND` without spawning a shell (rejecting `;`, `|`, `&`, `$`, backticks, quotes, and `..` traversal).
    - Confines `zfs receive`, `list`, `get`, `holds`, and optional `send` strictly to `--dataset-prefix`.
-   - Unconditionally rejects `zfs destroy` and `zfs rollback`.
-   - Optional `--quota-bytes` guard refuses `zfs receive` before disk exhaustion.
+   - Unconditionally rejects `zfs destroy` and `zfs rollback`, forces unmounted receives (`-u`), and restricts `-o` / `-x` property overrides to a strict safety allowlist.
+   - Optional `--quota-bytes` guard fails closed on query errors and aborts `zfs receive` streams both pre-flight and mid-transfer if disk usage would exceed the cap.
    - Hashes received streams (`sha256`) and logs compact JSONL transfer receipts.
 2. **`zfs-holdd`** — A minimal `root` systemd daemon that polls your backup pool and applies `zfs hold <tag> <snapshot>` to every newly arrived snapshot.
    - Because only `root` holds the ZFS `hold`/`release` privilege, even a compromised SSH account with `receive` rights cannot delete held snapshots (`cannot destroy snapshot: dataset is busy / has holds`).
@@ -42,8 +42,8 @@ go build -o /usr/local/bin/zfs-holdd ./cmd/zfs-holdd
 1. **Create an unprivileged replication user and ZFS dataset:**
 
    ```bash
-   zfs create -p tank/backups/alice
-   useradd -r -m -s /usr/sbin/nologin zz-alice
+   zfs create -p -o mountpoint=none -o canmount=off tank/backups/alice
+   useradd -r -m -s /bin/sh zz-alice
    zfs allow -u zz-alice create,mount,receive,send tank/backups/alice
    # Note: omit `destroy` and `rollback` from `zfs allow`!
    ```

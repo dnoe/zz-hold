@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -23,6 +24,8 @@ import (
 	"syscall"
 	"time"
 )
+
+const holdsBatchSize = 100
 
 type holdConfig struct {
 	RootDataset string
@@ -50,38 +53,49 @@ type snapshotInfo struct {
 }
 
 func main() {
-	var cfg holdConfig
-	flag.StringVar(&cfg.RootDataset, "root-dataset", "", "Required ZFS root dataset to monitor recursively (e.g. tank/backups)")
-	flag.StringVar(&cfg.HoldTag, "hold-tag", "zz_immutable", "ZFS hold tag applied to snapshots")
-	flag.DurationVar(&cfg.Interval, "interval", 30*time.Second, "Polling interval between ZFS snapshot hold sweeps")
-	flag.DurationVar(&cfg.Retention, "retention", 0, "Optional lock retention duration before releasing hold tag (0 = never release automatically)")
-	flag.StringVar(&cfg.ZFSBin, "zfs-bin", "zfs", "Path or name of the zfs binary")
-	flag.BoolVar(&cfg.Once, "once", false, "Run a single reconciliation pass and exit")
-	flag.BoolVar(&cfg.DryRun, "dry-run", false, "Log zfs hold/release actions without modifying ZFS state")
-	flag.Parse()
-
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if err := validateConfig(cfg); err != nil {
-		logger.Error("invalid configuration", "err", err)
-		os.Exit(2)
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	os.Exit(runCLI(ctx, os.Args[1:], os.Stdout, os.Stderr, osZFSRunner{}, time.Now))
+}
 
-	runner := osZFSRunner{}
-	stats, err := reconcileOnce(ctx, cfg, runner, time.Now().UTC(), logger)
+func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, r zfsRunner, nowFn func() time.Time) int {
+	var cfg holdConfig
+	fs := flag.NewFlagSet("zfs-holdd", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&cfg.RootDataset, "root-dataset", "", "Required ZFS root dataset to monitor recursively (e.g. tank/backups)")
+	fs.StringVar(&cfg.HoldTag, "hold-tag", "zz_immutable", "ZFS hold tag applied to snapshots")
+	fs.DurationVar(&cfg.Interval, "interval", 30*time.Second, "Polling interval between ZFS snapshot hold sweeps")
+	fs.DurationVar(&cfg.Retention, "retention", 0, "Optional lock retention duration before releasing hold tag (0 = never release automatically)")
+	fs.StringVar(&cfg.ZFSBin, "zfs-bin", "zfs", "Path or name of the zfs binary")
+	fs.BoolVar(&cfg.Once, "once", false, "Run a single reconciliation pass and exit")
+	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Log zfs hold/release actions without modifying ZFS state")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	logger := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	if err := validateConfig(cfg); err != nil {
+		logger.Error("invalid configuration", "err", err)
+		return 2
+	}
+
+	return runDaemon(ctx, cfg, r, nowFn, logger)
+}
+
+func runDaemon(ctx context.Context, cfg holdConfig, r zfsRunner, nowFn func() time.Time, logger *slog.Logger) int {
+	stats, err := reconcileOnce(ctx, cfg, r, nowFn().UTC(), logger)
 	if err != nil {
 		logger.Error("reconcile pass failed", "err", err)
 		if cfg.Once {
-			os.Exit(1)
+			return 1
 		}
 	} else {
 		logger.Info("reconcile pass complete", "scanned", stats.Scanned, "held", stats.Held, "released", stats.Released)
 	}
 
 	if cfg.Once {
-		return
+		return 0
 	}
 
 	ticker := time.NewTicker(cfg.Interval)
@@ -91,9 +105,9 @@ func main() {
 		select {
 		case <-ctx.Done():
 			logger.Info("shutting down zfs-holdd")
-			return
+			return 0
 		case <-ticker.C:
-			stats, err := reconcileOnce(ctx, cfg, runner, time.Now().UTC(), logger)
+			stats, err := reconcileOnce(ctx, cfg, r, nowFn().UTC(), logger)
 			if err != nil {
 				logger.Error("reconcile pass failed", "err", err)
 				continue
@@ -106,10 +120,12 @@ func main() {
 }
 
 func validateConfig(cfg holdConfig) error {
-	if strings.TrimSpace(cfg.RootDataset) == "" {
-		return errors.New("--root-dataset is required")
+	root := strings.TrimSpace(cfg.RootDataset)
+	if !isSafeDatasetPath(root) {
+		return errors.New("valid --root-dataset is required")
 	}
-	if strings.TrimSpace(cfg.HoldTag) == "" || strings.ContainsAny(cfg.HoldTag, " \t\n/\\@") {
+	tag := strings.TrimSpace(cfg.HoldTag)
+	if tag == "" || strings.HasPrefix(tag, "-") || !isSafeTagSegment(tag) {
 		return errors.New("valid --hold-tag is required")
 	}
 	if cfg.Interval <= 0 && !cfg.Once {
@@ -119,6 +135,32 @@ func validateConfig(cfg holdConfig) error {
 		return errors.New("--retention cannot be negative")
 	}
 	return nil
+}
+
+func isSafeDatasetPath(ds string) bool {
+	if ds == "" || strings.HasPrefix(ds, "-") || strings.HasPrefix(ds, "/") || strings.HasSuffix(ds, "/") || strings.Contains(ds, "..") {
+		return false
+	}
+	for _, part := range strings.Split(ds, "/") {
+		if !isSafeTagSegment(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeTagSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
 }
 
 type reconcileStats struct {
@@ -143,18 +185,9 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 		return stats, nil
 	}
 
-	heldSet := make(map[string]bool)
-	holdsOut, err := r.Output(ctx, cfg.ZFSBin, "holds", "-H", "-r", cfg.RootDataset)
+	heldSet, err := queryHeldSnapshots(ctx, r, cfg.ZFSBin, cfg.HoldTag, snaps)
 	if err != nil {
-		// Some ZFS versions exit non-zero when no snapshots exist, handled above;
-		// propagate real errors here so we don't spam duplicate `zfs hold`.
-		return stats, fmt.Errorf("zfs holds: %w (%s)", err, strings.TrimSpace(string(holdsOut)))
-	}
-	for _, line := range strings.Split(string(holdsOut), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[1] == cfg.HoldTag {
-			heldSet[fields[0]] = true
-		}
+		return stats, err
 	}
 
 	for _, snap := range snaps {
@@ -198,6 +231,31 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 	}
 
 	return stats, nil
+}
+
+// queryHeldSnapshots queries `zfs holds -H` in explicit snapshot batches because
+// OpenZFS requires snapshot names containing '@' rather than a filesystem root.
+func queryHeldSnapshots(ctx context.Context, r zfsRunner, zfsBin, holdTag string, snaps []snapshotInfo) (map[string]bool, error) {
+	heldSet := make(map[string]bool)
+	for i := 0; i < len(snaps); i += holdsBatchSize {
+		end := min(i+holdsBatchSize, len(snaps))
+		args := make([]string, 0, 2+end-i)
+		args = append(args, "holds", "-H")
+		for _, sn := range snaps[i:end] {
+			args = append(args, sn.Name)
+		}
+		holdsOut, err := r.Output(ctx, zfsBin, args...)
+		if err != nil {
+			return nil, fmt.Errorf("zfs holds: %w (%s)", err, strings.TrimSpace(string(holdsOut)))
+		}
+		for _, line := range strings.Split(string(holdsOut), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && fields[1] == holdTag {
+				heldSet[fields[0]] = true
+			}
+		}
+	}
+	return heldSet, nil
 }
 
 func parseSnapshotList(raw string) []snapshotInfo {

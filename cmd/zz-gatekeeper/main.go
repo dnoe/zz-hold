@@ -6,10 +6,10 @@
 //	command="/usr/local/bin/zz-gatekeeper --dataset-prefix=tank/backups/alice --quota-bytes=1099511627776",restrict ssh-ed25519 AAAA...
 //
 // It strictly validates $SSH_ORIGINAL_COMMAND against an allowlist of safe
-// ZFS/syncoid/mbuffer/lzop/zstd replication subcommands confined to the
-// configured dataset prefix, rejects shell metacharacters, enforces optional
-// dataset-used quota caps before allowing `zfs receive`, and prints a compact
-// JSON receipt after successful `zfs receive` streams.
+// ZFS replication subcommands confined to the configured dataset prefix, rejects
+// shell metacharacters and control bytes, forces unmounted receives (-u),
+// allowlists safe receive properties (-o/-x), enforces --quota-bytes fail-closed
+// both pre-flight and mid-stream, and records SHA-256 JSONL transfer receipts.
 package main
 
 import (
@@ -59,23 +59,33 @@ type receipt struct {
 }
 
 func main() {
-	var cfg config
-	flag.StringVar(&cfg.DatasetPrefix, "dataset-prefix", "", "Required ZFS dataset prefix for tenant confinement (e.g. tank/backups/alice)")
-	flag.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "Optional maximum ZFS used+referenced bytes allowed before rejecting zfs receive (0 = unlimited)")
-	flag.StringVar(&cfg.ZFSBin, "zfs-bin", "zfs", "Path or name of the zfs binary")
-	flag.StringVar(&cfg.ReceiptDir, "receipt-dir", defaultLogDir, "Optional directory to append JSON transfer receipts (empty to disable)")
-	flag.BoolVar(&cfg.AllowSend, "allow-send", true, "Allow read-only zfs send for restores/verifications")
-	flag.StringVar(&cfg.OriginalCmd, "original-cmd", os.Getenv("SSH_ORIGINAL_COMMAND"), "Override SSH_ORIGINAL_COMMAND (useful for dry testing)")
-	flag.Parse()
+	os.Exit(runCLI(os.Args[1:], os.Getenv("SSH_ORIGINAL_COMMAND"), os.Stdin, os.Stdout, os.Stderr, execRunner{}))
+}
 
-	if err := run(cfg, os.Stdin, os.Stdout, os.Stderr, execRunner{}); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			os.Exit(exitErr.ExitCode())
-		}
-		fmt.Fprintf(os.Stderr, "zz-gatekeeper: %v\n", err)
-		os.Exit(1)
+func runCLI(args []string, envOrigCmd string, stdin io.Reader, stdout, stderr io.Writer, r runner) int {
+	var cfg config
+	fs := flag.NewFlagSet("zz-gatekeeper", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.StringVar(&cfg.DatasetPrefix, "dataset-prefix", "", "Required ZFS dataset prefix for tenant confinement (e.g. tank/backups/alice)")
+	fs.Uint64Var(&cfg.QuotaBytes, "quota-bytes", 0, "Optional maximum ZFS used bytes allowed before/during zfs receive (0 = unlimited)")
+	fs.StringVar(&cfg.ZFSBin, "zfs-bin", "zfs", "Path or name of the zfs binary")
+	fs.StringVar(&cfg.ReceiptDir, "receipt-dir", defaultLogDir, "Optional directory to append JSON transfer receipts (empty to log on stderr)")
+	fs.BoolVar(&cfg.AllowSend, "allow-send", true, "Allow read-only zfs send for restores/verifications")
+	fs.StringVar(&cfg.OriginalCmd, "original-cmd", envOrigCmd, "Override SSH_ORIGINAL_COMMAND (useful for dry testing)")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
 	}
+
+	if err := run(cfg, stdin, stdout, stderr, r); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+			return exitErr.ExitCode()
+		}
+		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 type runner interface {
@@ -97,6 +107,14 @@ func (execRunner) Run(name string, args []string, stdin io.Reader, stdout, stder
 	return cmd.Run()
 }
 
+type quotaExceededError struct {
+	limit uint64
+}
+
+func (e quotaExceededError) Error() string {
+	return fmt.Sprintf("stream exceeded remaining quota budget (%d bytes)", e.limit)
+}
+
 func run(cfg config, stdin io.Reader, stdout, stderr io.Writer, r runner) error {
 	prefix := strings.Trim(strings.TrimSpace(cfg.DatasetPrefix), "/")
 	if !isSafeDatasetPath(prefix) {
@@ -111,14 +129,19 @@ func run(cfg config, stdin io.Reader, stdout, stderr io.Writer, r runner) error 
 		return fmt.Errorf("command rejected: %w", err)
 	}
 
+	var streamLimit uint64
 	if spec.IsReceive && cfg.QuotaBytes > 0 {
-		used, err := queryDatasetUsed(r, cfg.ZFSBin, prefix)
-		if err == nil && used >= cfg.QuotaBytes {
+		used, qErr := queryDatasetUsed(r, cfg.ZFSBin, prefix)
+		if qErr != nil {
+			// Fail closed so a quota query error cannot bypass --quota-bytes enforcement.
+			return fmt.Errorf("quota check failed on %s: %w; snapshot receive refused", prefix, qErr)
+		}
+		if used >= cfg.QuotaBytes {
 			return fmt.Errorf("quota exceeded on %s (%d >= %d bytes); snapshot receive refused", prefix, used, cfg.QuotaBytes)
 		}
+		streamLimit = cfg.QuotaBytes - used
 	}
 
-	bin := cfg.ZFSBin
 	if spec.Kind == "command_v" {
 		// Minimal probe support for `syncoid` / `sanoid` tooling checking available compressors.
 		_, _ = fmt.Fprintln(stdout, spec.Target)
@@ -131,16 +154,19 @@ func run(cfg config, stdin io.Reader, stdout, stderr io.Writer, r runner) error 
 
 	hasher := sha256.New()
 	var bytesIn atomic.Int64
+	var lcr *limitedCountingReader
 	cmdStdin := stdin
 	if spec.IsReceive {
-		cmdStdin = &countingReader{
+		lcr = &limitedCountingReader{
 			r:     stdin,
 			count: &bytesIn,
 			hash:  hasher,
+			limit: streamLimit,
 		}
+		cmdStdin = lcr
 	}
 
-	runErr := r.Run(bin, spec.Args, cmdStdin, stdout, stderr)
+	runErr := r.Run(cfg.ZFSBin, spec.Args, cmdStdin, stdout, stderr)
 	if spec.IsReceive {
 		rcpt := receipt{
 			Timestamp:     time.Now().UTC().Format(time.RFC3339),
@@ -150,53 +176,93 @@ func run(cfg config, stdin io.Reader, stdout, stderr io.Writer, r runner) error 
 			BytesIn:       bytesIn.Load(),
 			StreamSHA256:  hex.EncodeToString(hasher.Sum(nil)),
 		}
-		if runErr != nil {
+		if lcr != nil && lcr.exceeded.Load() {
 			rcpt.ExitCode = 1
+			writeReceipt(cfg.ReceiptDir, rcpt, stderr)
+			return fmt.Errorf("quota exceeded mid-stream on %s (%d byte cap); snapshot receive aborted", prefix, cfg.QuotaBytes)
+		}
+		if runErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(runErr, &exitErr) && exitErr.ExitCode() > 0 {
+				rcpt.ExitCode = exitErr.ExitCode()
+			} else {
+				rcpt.ExitCode = 1
+			}
 		}
 		writeReceipt(cfg.ReceiptDir, rcpt, stderr)
 	}
 	return runErr
 }
 
-type countingReader struct {
-	r     io.Reader
-	count *atomic.Int64
-	hash  io.Writer
+type limitedCountingReader struct {
+	r        io.Reader
+	count    *atomic.Int64
+	hash     io.Writer
+	limit    uint64 // 0 = unlimited
+	exceeded atomic.Bool
 }
 
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
+func (c *limitedCountingReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	buf := p
+	if c.limit > 0 {
+		used := uint64(c.count.Load())
+		if used >= c.limit {
+			// Probe 1 byte to distinguish exact-limit EOF from over-limit stream.
+			buf = p[:1]
+		} else if rem := c.limit - used; uint64(len(buf)) > rem+1 {
+			buf = p[:rem+1]
+		}
+	}
+
+	n, err := c.r.Read(buf)
 	if n > 0 {
+		used := uint64(c.count.Load())
+		if c.limit > 0 && used+uint64(n) > c.limit {
+			allowed := int(c.limit - used)
+			if allowed > 0 {
+				c.count.Add(int64(allowed))
+				if c.hash != nil {
+					_, _ = c.hash.Write(buf[:allowed])
+				}
+			}
+			c.exceeded.Store(true)
+			return allowed, quotaExceededError{limit: c.limit}
+		}
 		c.count.Add(int64(n))
 		if c.hash != nil {
-			_, _ = c.hash.Write(p[:n])
+			_, _ = c.hash.Write(buf[:n])
 		}
 	}
 	return n, err
 }
 
 func writeReceipt(dir string, rcpt receipt, stderr io.Writer) {
+	b, err := json.Marshal(rcpt)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper warning: marshal receipt failed: %v\n", err)
+		return
+	}
 	if dir == "" {
-		b, err := json.Marshal(rcpt)
-		if err == nil {
-			_, _ = fmt.Fprintf(stderr, "zz-gatekeeper receipt: %s\n", b)
-		}
+		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper receipt: %s\n", b)
 		return
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return
-	}
-	b, err := json.Marshal(rcpt)
-	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper warning: mkdir receipt dir %s: %v\n", dir, err)
 		return
 	}
 	p := filepath.Join(dir, time.Now().UTC().Format("2006-01-02")+".jsonl")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
 	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper warning: open receipt %s: %v\n", p, err)
 		return
 	}
 	defer f.Close()
-	_, _ = f.Write(append(b, '\n'))
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper warning: write receipt %s: %v\n", p, err)
+	}
 }
 
 func queryDatasetUsed(r runner, zfsBin, dataset string) (uint64, error) {
@@ -211,15 +277,21 @@ func queryDatasetUsed(r runner, zfsBin, dataset string) (uint64, error) {
 // parseAllowedCommand parses SSH_ORIGINAL_COMMAND without invoking a shell and
 // ensures every ZFS dataset argument stays strictly inside datasetPrefix.
 func parseAllowedCommand(raw, datasetPrefix string, allowSend bool) (*commandSpec, error) {
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			return nil, errors.New("forbidden control character in command")
+		}
+	}
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, errors.New("empty SSH_ORIGINAL_COMMAND")
 	}
-	if strings.ContainsAny(raw, ";&|`$><\n\r\\'\"") {
+	if strings.ContainsAny(raw, ";&|`$><\\'\"") {
 		return nil, errors.New("forbidden shell metacharacters in command")
 	}
 
-	// Support syncoid-style capability probes (`command -v lzop` / `command -v zstd` / `command -v mbuffer`)
+	// Support syncoid-style capability probes (`command -v lzop` / `command -v zstd` / `command -v mbuffer`).
 	if strings.HasPrefix(raw, "command -v ") {
 		tool := strings.TrimSpace(strings.TrimPrefix(raw, "command -v "))
 		switch tool {
@@ -238,8 +310,6 @@ func parseAllowedCommand(raw, datasetPrefix string, allowSend bool) (*commandSpe
 		return nil, errors.New("command too short")
 	}
 
-	// Unwrap optional `sudo zfs ...` only if the user already has NOPASSWD zfs recv;
-	// recommend native `zfs allow` delegations instead of sudo.
 	if tokens[0] == "zfs" || tokens[0] == "/sbin/zfs" || tokens[0] == "/usr/sbin/zfs" {
 		tokens = tokens[1:]
 	} else {
@@ -274,25 +344,36 @@ func parseAllowedCommand(raw, datasetPrefix string, allowSend bool) (*commandSpe
 
 func validateReceive(args []string, prefix string) (*commandSpec, error) {
 	var target string
-	outArgs := []string{"receive"}
-	expectOptVal := false
+	var flagArgs []string
+	expectOpt := ""
+	hasUnmounted := false
 	for _, tok := range args {
-		if expectOptVal {
-			if !isSafePropertyOrValue(tok) {
-				return nil, fmt.Errorf("invalid receive option value %q", tok)
+		if expectOpt != "" {
+			switch expectOpt {
+			case "-o":
+				if !isSafeReceiveOption(tok) {
+					return nil, fmt.Errorf("disallowed receive property override %q", tok)
+				}
+			case "-x":
+				if !isSafeStripProp(tok) {
+					return nil, fmt.Errorf("disallowed receive strip property %q", tok)
+				}
 			}
-			outArgs = append(outArgs, tok)
-			expectOptVal = false
+			flagArgs = append(flagArgs, tok)
+			expectOpt = ""
 			continue
 		}
 		if strings.HasPrefix(tok, "-") {
-			// -F is allowed for initial incremental sync, but holds prevent destroying held snapshots.
+			// -F is allowed for initial incremental sync, while root holds prevent destroying held snapshots.
 			switch tok {
-			case "-s", "-u", "-v", "-d", "-e", "-F", "-n", "-h":
-				outArgs = append(outArgs, tok)
+			case "-u":
+				hasUnmounted = true
+				flagArgs = append(flagArgs, tok)
+			case "-s", "-v", "-d", "-e", "-F", "-n", "-h":
+				flagArgs = append(flagArgs, tok)
 			case "-o", "-x":
-				outArgs = append(outArgs, tok)
-				expectOptVal = true
+				flagArgs = append(flagArgs, tok)
+				expectOpt = tok
 			default:
 				return nil, fmt.Errorf("receive flag %q not permitted", tok)
 			}
@@ -302,14 +383,20 @@ func validateReceive(args []string, prefix string) (*commandSpec, error) {
 			return nil, errors.New("multiple receive targets provided")
 		}
 		target = tok
-		outArgs = append(outArgs, tok)
 	}
-	if expectOptVal {
+	if expectOpt != "" {
 		return nil, errors.New("dangling option flag in zfs receive")
 	}
 	if !datasetInPrefix(target, prefix, true) {
 		return nil, fmt.Errorf("receive target %q outside prefix %q", target, prefix)
 	}
+	outArgs := []string{"receive"}
+	if !hasUnmounted {
+		// Always force unmounted receives so incoming datasets never mount over host paths.
+		outArgs = append(outArgs, "-u")
+	}
+	outArgs = append(outArgs, flagArgs...)
+	outArgs = append(outArgs, target)
 	return &commandSpec{
 		Kind:      "zfs_receive",
 		Args:      outArgs,
@@ -333,9 +420,9 @@ func validateList(args []string, prefix string) (*commandSpec, error) {
 		}
 		if strings.HasPrefix(tok, "-") {
 			switch tok {
-			case "-H", "-p", "-r", "-s", "-S":
+			case "-H", "-p", "-r":
 				outArgs = append(outArgs, tok)
-			case "-t", "-o", "-d":
+			case "-t", "-o", "-d", "-s", "-S":
 				outArgs = append(outArgs, tok)
 				expectVal = true
 			default:
@@ -426,14 +513,13 @@ func validateHolds(args []string, prefix string) (*commandSpec, error) {
 
 func validateSend(args []string, prefix string) (*commandSpec, error) {
 	outArgs := []string{"send"}
-	var snaps []string
+	var targetSnap string
 	expectIncremental := false
 	for _, tok := range args {
 		if expectIncremental {
 			if !datasetInPrefix(tok, prefix, true) || !strings.Contains(tok, "@") {
 				return nil, fmt.Errorf("incremental base %q outside prefix or not a snapshot", tok)
 			}
-			snaps = append(snaps, tok)
 			outArgs = append(outArgs, tok)
 			expectIncremental = false
 			continue
@@ -450,16 +536,19 @@ func validateSend(args []string, prefix string) (*commandSpec, error) {
 			}
 			continue
 		}
+		if targetSnap != "" {
+			return nil, errors.New("multiple target snapshots in zfs send")
+		}
 		if !datasetInPrefix(tok, prefix, true) || !strings.Contains(tok, "@") {
 			return nil, fmt.Errorf("send snapshot %q invalid or outside prefix %q", tok, prefix)
 		}
-		snaps = append(snaps, tok)
+		targetSnap = tok
 		outArgs = append(outArgs, tok)
 	}
-	if expectIncremental || len(snaps) == 0 {
+	if expectIncremental || targetSnap == "" {
 		return nil, errors.New("zfs send requires at least one snapshot within prefix")
 	}
-	return &commandSpec{Kind: "zfs_send", Args: outArgs, Target: snaps[len(snaps)-1]}, nil
+	return &commandSpec{Kind: "zfs_send", Args: outArgs, Target: targetSnap}, nil
 }
 
 func datasetInPrefix(target, prefix string, allowSnap bool) bool {
@@ -484,7 +573,7 @@ func datasetInPrefix(target, prefix string, allowSnap bool) bool {
 }
 
 func isSafeDatasetPath(ds string) bool {
-	if ds == "" || strings.HasPrefix(ds, "/") || strings.HasSuffix(ds, "/") || strings.Contains(ds, "..") {
+	if ds == "" || strings.HasPrefix(ds, "-") || strings.HasPrefix(ds, "/") || strings.HasSuffix(ds, "/") || strings.Contains(ds, "..") {
 		return false
 	}
 	parts := strings.Split(ds, "/")
@@ -522,4 +611,35 @@ func isSafePropertyOrValue(s string) bool {
 		}
 	}
 	return true
+}
+
+func isSafeReceiveOption(s string) bool {
+	prop, val, ok := strings.Cut(s, "=")
+	if !ok || prop == "" || val == "" || !isSafePropertyOrValue(s) {
+		return false
+	}
+	switch prop {
+	case "mountpoint":
+		return val == "none"
+	case "canmount":
+		return val == "off"
+	case "readonly":
+		return val == "on"
+	case "compression", "atime", "relatime", "recordsize", "xattr", "acltype",
+		"copies", "logbias", "primarycache", "secondarycache", "sync", "dedup":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeStripProp(prop string) bool {
+	switch prop {
+	case "mountpoint", "canmount", "sharenfs", "sharesmb", "quota", "refquota",
+		"reservation", "refreservation", "compression", "atime", "recordsize",
+		"volblocksize", "readonly":
+		return true
+	default:
+		return false
+	}
 }

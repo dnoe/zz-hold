@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -20,6 +25,7 @@ type fakeZFS struct {
 	holdErr    error
 	releaseErr error
 	calls      [][]string
+	holdsCalls atomic.Int32
 }
 
 func (f *fakeZFS) Output(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -29,6 +35,7 @@ func (f *fakeZFS) Output(_ context.Context, name string, args ...string) ([]byte
 		case "list":
 			return []byte(f.listOut), f.listErr
 		case "holds":
+			f.holdsCalls.Add(1)
 			return []byte(f.holdsOut), f.holdsErr
 		case "hold":
 			return []byte(f.holdOut), f.holdErr
@@ -70,7 +77,7 @@ func TestReconcileHoldAndReleaseRetention(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 
-	var sawHold, sawRelease bool
+	var sawHold, sawRelease, sawBatchHolds bool
 	for _, call := range fz.calls {
 		line := strings.Join(call, " ")
 		if line == "zfs hold zz_immutable tank/backups/alice@new" {
@@ -79,17 +86,38 @@ func TestReconcileHoldAndReleaseRetention(t *testing.T) {
 		if line == "zfs release zz_immutable tank/backups/alice@old" {
 			sawRelease = true
 		}
+		if strings.HasPrefix(line, "zfs holds -H tank/backups/alice@old ") {
+			sawBatchHolds = true
+		}
 	}
-	if !sawHold || !sawRelease {
-		t.Fatalf("expected hold and release calls, got %v", fz.calls)
+	if !sawHold || !sawRelease || !sawBatchHolds {
+		t.Fatalf("expected hold, release, and snapshot-batch holds calls, got %v", fz.calls)
 	}
 }
 
-func TestReconcileEdgeCasesAndDryRun(t *testing.T) {
+func TestReconcileBatchingAndEdgeCases(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	now := time.Unix(1700000000, 0).UTC()
 	oldTS := now.Add(-72 * time.Hour).Unix()
 	freshTS := now.Add(-1 * time.Hour).Unix()
+
+	t.Run("multi_batch_holds_over_100_snaps", func(t *testing.T) {
+		var listLines []string
+		for i := 0; i < 105; i++ {
+			listLines = append(listLines, fmt.Sprintf("tank/backups@s%03d\t%d", i, freshTS))
+		}
+		fz := &fakeZFS{listOut: strings.Join(listLines, "\n")}
+		stats, err := reconcileOnce(context.Background(), holdConfig{
+			RootDataset: "tank/backups",
+			HoldTag:     "zz_immutable",
+		}, fz, now, logger)
+		if err != nil || stats.Scanned != 105 || stats.Held != 105 {
+			t.Fatalf("unexpected batch stats: %+v err=%v", stats, err)
+		}
+		if fz.holdsCalls.Load() != 2 {
+			t.Fatalf("expected 2 holds batches for 105 snaps, got %d", fz.holdsCalls.Load())
+		}
+	})
 
 	t.Run("empty_list", func(t *testing.T) {
 		fz := &fakeZFS{listOut: "\nnot-a-snapshot\t123\n"}
@@ -116,11 +144,8 @@ func TestReconcileEdgeCasesAndDryRun(t *testing.T) {
 			Retention:   24 * time.Hour,
 			DryRun:      true,
 		}, fz, now, logger)
-		if err != nil {
-			t.Fatalf("dry-run failed: %v", err)
-		}
-		if stats.Held != 1 || stats.Released != 1 {
-			t.Fatalf("unexpected dry-run stats: %+v", stats)
+		if err != nil || stats.Held != 1 || stats.Released != 1 {
+			t.Fatalf("dry-run failed: stats=%+v err=%v", stats, err)
 		}
 		if len(fz.calls) != 2 {
 			t.Fatalf("dry-run must not invoke hold/release, calls=%v", fz.calls)
@@ -181,23 +206,76 @@ func TestReconcileEdgeCasesAndDryRun(t *testing.T) {
 	})
 }
 
-func TestValidateConfig(t *testing.T) {
-	if err := validateConfig(holdConfig{RootDataset: "", HoldTag: "zz_immutable", Once: true}); err == nil {
-		t.Fatal("expected missing root-dataset error")
+func TestValidateConfigAndCLIAndDaemon(t *testing.T) {
+	badConfigs := []holdConfig{
+		{RootDataset: "", HoldTag: "zz", Once: true},
+		{RootDataset: "/tank/backups", HoldTag: "zz", Once: true},
+		{RootDataset: "tank/../bad", HoldTag: "zz", Once: true},
+		{RootDataset: "-flag", HoldTag: "zz", Once: true},
+		{RootDataset: "tank/bad!", HoldTag: "zz", Once: true},
+		{RootDataset: "tank/backups", HoldTag: "", Once: true},
+		{RootDataset: "tank/backups", HoldTag: "-bad", Once: true},
+		{RootDataset: "tank/backups", HoldTag: "bad/tag", Once: true},
+		{RootDataset: "tank/backups", HoldTag: "zz", Interval: 0, Once: false},
+		{RootDataset: "tank/backups", HoldTag: "zz", Retention: -time.Second, Once: true},
 	}
-	if err := validateConfig(holdConfig{RootDataset: "tank/backups", HoldTag: "bad/tag", Once: true}); err == nil {
-		t.Fatal("expected invalid hold-tag error")
-	}
-	if err := validateConfig(holdConfig{RootDataset: "tank/backups", HoldTag: "zz", Interval: 0, Once: false}); err == nil {
-		t.Fatal("expected non-positive interval error")
-	}
-	if err := validateConfig(holdConfig{RootDataset: "tank/backups", HoldTag: "zz", Retention: -time.Second, Once: true}); err == nil {
-		t.Fatal("expected negative retention error")
+	for _, cfg := range badConfigs {
+		if err := validateConfig(cfg); err == nil {
+			t.Fatalf("expected validateConfig error for %+v", cfg)
+		}
 	}
 	if err := validateConfig(holdConfig{RootDataset: "tank/backups", HoldTag: "zz_immutable", Once: true}); err != nil {
 		t.Fatalf("unexpected once config error: %v", err)
 	}
 	if err := validateConfig(holdConfig{RootDataset: "tank/backups", HoldTag: "zz_immutable", Interval: 10 * time.Second}); err != nil {
 		t.Fatalf("unexpected valid config error: %v", err)
+	}
+
+	nowFn := func() time.Time { return time.Unix(1700000000, 0).UTC() }
+	var stdout, stderr bytes.Buffer
+
+	// Flag parse & validation failures -> exit 2
+	if code := runCLI(context.Background(), []string{"--bad-flag"}, &stdout, &stderr, &fakeZFS{}, nowFn); code != 2 {
+		t.Fatalf("bad flag code=%d, want 2", code)
+	}
+	if code := runCLI(context.Background(), []string{"--once"}, &stdout, &stderr, &fakeZFS{}, nowFn); code != 2 {
+		t.Fatalf("missing root-dataset code=%d, want 2", code)
+	}
+
+	// --once pass failure -> exit 1; success -> exit 0
+	if code := runCLI(context.Background(), []string{"--root-dataset=tank/backups", "--once"}, &stdout, &stderr, &fakeZFS{listErr: errors.New("io")}, nowFn); code != 1 {
+		t.Fatalf("once error code=%d, want 1", code)
+	}
+	if code := runCLI(context.Background(), []string{"--root-dataset=tank/backups", "--once"}, &stdout, &stderr, &fakeZFS{listOut: ""}, nowFn); code != 0 {
+		t.Fatalf("once ok code=%d, want 0", code)
+	}
+
+	// Daemon mode logs initial failure, ticks multiple times, and shuts down cleanly on cancel.
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
+	defer cancel()
+	fzTick := &fakeZFS{listOut: fmt.Sprintf("tank/backups@s1\t%d\n", nowFn().Unix())}
+	stdout.Reset()
+	code := runCLI(ctx, []string{"--root-dataset=tank/backups", "--interval=8ms"}, &stdout, &stderr, fzTick, nowFn)
+	if code != 0 || !strings.Contains(stdout.String(), "shutting down zfs-holdd") {
+		t.Fatalf("daemon loop code=%d out=%q", code, stdout.String())
+	}
+
+	// Cover initial failure continuing into daemon ticker loop + tick error branch.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel2()
+	fzErrTick := &fakeZFS{listErr: errors.New("transient")}
+	stdout.Reset()
+	code2 := runDaemon(ctx2, holdConfig{RootDataset: "tank/backups", HoldTag: "zz", Interval: 8 * time.Millisecond}, fzErrTick, nowFn,
+		slog.New(slog.NewTextHandler(&stdout, nil)))
+	if code2 != 0 || !strings.Contains(stdout.String(), "reconcile pass failed") {
+		t.Fatalf("daemon err loop code=%d out=%q", code2, stdout.String())
+	}
+
+	// Cover osZFSRunner.Output with real executable script
+	script := filepath.Join(t.TempDir(), "fake-zfs")
+	_ = os.WriteFile(script, []byte("#!/bin/sh\necho ok\n"), 0o755)
+	out, err := (osZFSRunner{}).Output(context.Background(), script, "version")
+	if err != nil || strings.TrimSpace(string(out)) != "ok" {
+		t.Fatalf("osZFSRunner failed: out=%q err=%v", string(out), err)
 	}
 }
