@@ -1,0 +1,11 @@
+# Binaries and build output
+bin/
+dist/
+*.exe
+*.test
+*.out
+
+# Local state and runtime artifacts
+*.db
+*.log
+.DS_Store

@@ -1,0 +1,21 @@
+[Unit]
+Description=ZFS Immutable Snapshot Hold Daemon (zz-hold)
+After=zfs-mount.service
+Requires=zfs-mount.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/zfs-holdd \
+  --root-dataset=tank/backups \
+  --hold-tag=zz_immutable \
+  --interval=30s \
+  --retention=720h
+Restart=always
+RestartSec=5s
+NoNewPrivileges=no
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
