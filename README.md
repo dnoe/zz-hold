@@ -23,13 +23,15 @@ Standard `zfs send | ssh backup@remote zfs recv ...` setups grant the SSH push k
 > **Don't want to manage a remote ZFS host or storage pool yourself?**
 > Managed WireGuard-encrypted ZFS replication with hardware-isolated ZFS holds and 2-region uptime alerts is hosted at **[zpoolzebra.net](https://zpoolzebra.net)**.
 >
-> **Architecture & Ops Guides:** [Ransomware-Immutable ZFS Backups](https://zpoolzebra.net/docs/ransomware-immutable-zfs-backups) · [TrueNAS SCALE Offsite Replication](https://zpoolzebra.net/docs/truenas-scale-offsite-replication) · [Linux `syncoid` + Heartbeats](https://zpoolzebra.net/docs/linux-syncoid-systemd-heartbeats) · [All Docs](https://zpoolzebra.net/docs) · [LLMs.txt](https://zpoolzebra.net/llms.txt)
+> **Architecture & Ops Guides:** [ZpoolZebra vs. rsync.net, BorgBase & Wasabi](https://zpoolzebra.net/docs/zpoolzebra-vs-rsync-net-borgbase-wasabi) · [Ransomware-Immutable ZFS Backups](https://zpoolzebra.net/docs/ransomware-immutable-zfs-backups) · [TrueNAS SCALE Offsite Replication](https://zpoolzebra.net/docs/truenas-scale-offsite-replication) · [Linux `syncoid` + Heartbeats](https://zpoolzebra.net/docs/linux-syncoid-systemd-heartbeats) · [All Docs](https://zpoolzebra.net/docs) · [LLMs.txt](https://zpoolzebra.net/llms.txt)
+>
+> **Self-Hosted (`$0`, MIT) vs. Managed ZpoolZebra:** Run `zz-hold` + `zebractl` free on your own secondary ZFS hardware, or use managed offsite ZFS vaults on [zpoolzebra.net](https://zpoolzebra.net) (`$7/mo` Witness 14-day trial, `$19/mo` Herd 100G w/ 14d root `zfs hold`, `$39/mo` Vault 250G w/ 30d root `zfs hold`).
 
 ## Installation
 
-Requires Go 1.23+ (zero external module dependencies):
-
 ```bash
+brew install dnoe/tap/zz-hold
+# or
 go install github.com/dnoe/zz-hold/cmd/zz-gatekeeper@latest
 go install github.com/dnoe/zz-hold/cmd/zfs-holdd@latest
 ```
