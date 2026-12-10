@@ -21,7 +21,9 @@ Standard `zfs send | ssh backup@remote zfs recv ...` setups grant the SSH push k
    - Optional `--retention` (e.g. `720h` for 30 days) automatically releases old holds once snapshots age past the immutability window.
 
 > **Don't want to manage a remote ZFS host or storage pool yourself?**
-> Managed WireGuard-encrypted ZFS replication with hardware-isolated ZFS holds and 2-region uptime alerts is hosted at **[ZpoolZebra](https://zpoolzebra.net)**.
+> Managed WireGuard-encrypted ZFS replication with hardware-isolated ZFS holds and 2-region uptime alerts is hosted at **[zpoolzebra.net](https://zpoolzebra.net)**.
+>
+> **Architecture & Ops Guides:** [Ransomware-Immutable ZFS Backups](https://zpoolzebra.net/docs/ransomware-immutable-zfs-backups) · [TrueNAS SCALE Offsite Replication](https://zpoolzebra.net/docs/truenas-scale-offsite-replication) · [Linux `syncoid` + Heartbeats](https://zpoolzebra.net/docs/linux-syncoid-systemd-heartbeats) · [All Docs](https://zpoolzebra.net/docs) · [LLMs.txt](https://zpoolzebra.net/llms.txt)
 
 ## Installation
 
