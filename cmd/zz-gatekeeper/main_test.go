@@ -7,21 +7,32 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeRunner struct {
-	usedOut    string
-	usedErr    error
-	runCalls   [][]string
-	runStdin   string
-	runErr     error
-	consumeErr error
+	usedOut     string
+	usedErr     error
+	outputCalls [][]string
+	runCalls    [][]string
+	runStdin    string
+	runErr      error
+	consumeErr  error
+	onOutput    func(name string, args ...string) ([]byte, error)
+	onRun       func(name string, args []string, stdin io.Reader, stdout, stderr io.Writer) error
 }
 
 func (f *fakeRunner) Output(name string, args ...string) ([]byte, error) {
+	f.outputCalls = append(f.outputCalls, append([]string{name}, args...))
+	if f.onOutput != nil {
+		return f.onOutput(name, args...)
+	}
 	if f.usedErr != nil {
 		return nil, f.usedErr
 	}
@@ -31,6 +42,9 @@ func (f *fakeRunner) Output(name string, args ...string) ([]byte, error) {
 func (f *fakeRunner) Run(name string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	call := append([]string{name}, args...)
 	f.runCalls = append(f.runCalls, call)
+	if f.onRun != nil {
+		return f.onRun(name, args, stdin, stdout, stderr)
+	}
 	if stdin != nil {
 		b, err := io.ReadAll(stdin)
 		f.runStdin = string(b)
@@ -55,18 +69,27 @@ func TestParseAllowedCommand(t *testing.T) {
 		wantKind  string
 	}{
 		{"recv_subdataset", "zfs receive -s -u -o mountpoint=none -x compression tank/backups/alice/nas1", true, true, "zfs_receive"},
-		{"recv_safe_props", "zfs recv -F -o canmount=off -o readonly=on -o compression=zstd -x mountpoint tank/backups/alice", true, true, "zfs_receive"},
+		{"recv_safe_props", "zfs recv -F -o canmount=off -o readonly=on -o compression=zstd -o recordsize=128K -o xattr=sa -o acltype=posix -o dnodesize=auto -o atime=off -o relatime=on -x mountpoint tank/backups/alice", true, true, "zfs_receive"},
+		{"recv_bundled_flags_quoted", "zfs recv -Fu -s 'tank/backups/alice/nas1'", true, true, "zfs_receive"},
+		{"recv_su_bundled", "zfs recv -su tank/backups/alice/nas1", true, true, "zfs_receive"},
+		{"recv_abort", "zfs recv -A tank/backups/alice/nas1", true, true, "zfs_receive_abort"},
+		{"recv_abort_verbose_quoted", "zfs receive -Av 'tank/backups/alice/nas1'", true, true, "zfs_receive_abort"},
 		{"sbin_zfs_prefix", "/sbin/zfs list -H -s creation -S name tank/backups/alice", true, true, "zfs_list"},
 		{"usrsbin_zfs_prefix", "/usr/sbin/zfs list -r -d 2 tank/backups/alice", true, true, "zfs_list"},
 		{"list_snaps", "zfs list -H -t snapshot -o name tank/backups/alice/nas1", true, true, "zfs_list"},
+		{"list_hp_bundled_quoted", "zfs list -Hp -t snapshot -o name 'tank/backups/alice/nas1'", true, true, "zfs_list"},
 		{"get_receive_token", "zfs get -H -o value receive_resume_token tank/backups/alice/nas1", true, true, "zfs_get"},
 		{"get_with_flags", "zfs get -H -p -r -s local,received -t filesystem -d 1 used,avail tank/backups/alice", true, true, "zfs_get"},
+		{"get_bundled_hpd_quoted", "zfs get -Hpd 1 -o value used 'tank/backups/alice'", true, true, "zfs_get"},
 		{"holds_valid", "zfs holds -H -r tank/backups/alice/nas1@day1", true, true, "zfs_holds"},
+		{"holds_bundled_hr_quoted", "zfs holds -Hr 'tank/backups/alice/nas1@day1'", true, true, "zfs_holds"},
 		{"send_encrypted_raw", "zfs send -w -c -I tank/backups/alice@day1 tank/backups/alice@day2", true, true, "zfs_send"},
 		{"send_single_snap", "zfs send -w -L -e -p -R -n -P tank/backups/alice@day1", true, true, "zfs_send"},
+		{"send_bundled_wr_bookmark", "zfs send -wR -i 'tank/backups/alice#bm1' 'tank/backups/alice@day2'", true, true, "zfs_send"},
 		{"command_probe", "command -v zstd", true, true, "command_v"},
 		{"uname_plain", "uname", true, true, "uname"},
 		{"uname_s", "uname -s", true, true, "uname"},
+		{"echo_n", "echo -n", true, true, "echo_n"},
 		{"reject_empty", "   ", true, false, ""},
 		{"reject_control_char", "zfs list tank/backups/alice\x00", true, false, ""},
 		{"reject_short", "zfs", true, false, ""},
@@ -85,6 +108,20 @@ func TestParseAllowedCommand(t *testing.T) {
 		{"reject_recv_disallowed_mountpoint", "zfs receive -o mountpoint=/etc tank/backups/alice", true, false, ""},
 		{"reject_recv_disallowed_canmount", "zfs receive -o canmount=on tank/backups/alice", true, false, ""},
 		{"reject_recv_disallowed_readonly", "zfs receive -o readonly=off tank/backups/alice", true, false, ""},
+		{"reject_recv_removed_copies", "zfs receive -o copies=2 tank/backups/alice", true, false, ""},
+		{"reject_recv_removed_dedup", "zfs receive -o dedup=on tank/backups/alice", true, false, ""},
+		{"reject_recv_removed_sync", "zfs receive -o sync=always tank/backups/alice", true, false, ""},
+		{"reject_recv_removed_logbias", "zfs receive -o logbias=throughput tank/backups/alice", true, false, ""},
+		{"reject_recv_removed_primarycache", "zfs receive -o primarycache=none tank/backups/alice", true, false, ""},
+		{"reject_recv_removed_secondarycache", "zfs receive -o secondarycache=none tank/backups/alice", true, false, ""},
+		{"reject_recv_bad_compression", "zfs receive -o compression=zstd-99 tank/backups/alice", true, false, ""},
+		{"reject_recv_bad_recordsize", "zfs receive -o recordsize=1234 tank/backups/alice", true, false, ""},
+		{"reject_recv_bad_xattr", "zfs receive -o xattr=bogus tank/backups/alice", true, false, ""},
+		{"reject_recv_bad_acltype", "zfs receive -o acltype=bogus tank/backups/alice", true, false, ""},
+		{"reject_recv_bad_dnodesize", "zfs receive -o dnodesize=32k tank/backups/alice", true, false, ""},
+		{"reject_recv_bad_atime", "zfs receive -o atime=maybe tank/backups/alice", true, false, ""},
+		{"reject_recv_abort_with_u", "zfs receive -A -u tank/backups/alice", true, false, ""},
+		{"reject_recv_abort_with_opt", "zfs receive -A -o compression=zstd tank/backups/alice", true, false, ""},
 		{"reject_recv_disallowed_strip", "zfs receive -x exec tank/backups/alice", true, false, ""},
 		{"reject_recv_dangling_opt", "zfs receive -o", true, false, ""},
 		{"reject_recv_multi_target", "zfs receive tank/backups/alice/a tank/backups/alice/b", true, false, ""},
@@ -97,17 +134,31 @@ func TestParseAllowedCommand(t *testing.T) {
 		{"reject_get_bad_opt_val", "zfs get -o val! used tank/backups/alice", true, false, ""},
 		{"reject_get_dangling", "zfs get -o used", true, false, ""},
 		{"reject_get_bad_prop", "zfs get bad!prop tank/backups/alice", true, false, ""},
+		{"reject_get_keylocation", "zfs get keylocation tank/backups/alice", true, false, ""},
+		{"reject_get_all", "zfs get all tank/backups/alice", true, false, ""},
+		{"reject_get_mixed_keylocation", "zfs get used,keylocation tank/backups/alice", true, false, ""},
+		{"reject_get_bad_o_field", "zfs get -o bogus used tank/backups/alice", true, false, ""},
+		{"reject_get_bad_s_source", "zfs get -s bogus used tank/backups/alice", true, false, ""},
+		{"reject_get_bad_t_type", "zfs get -t bogus used tank/backups/alice", true, false, ""},
+		{"reject_get_bad_d_depth", "zfs get -d -1 used tank/backups/alice", true, false, ""},
 		{"reject_get_outside_prefix", "zfs get used tank/backups/bob", true, false, ""},
 		{"reject_holds_bad_flag", "zfs holds -p tank/backups/alice@s1", true, false, ""},
+		{"reject_holds_bundled_hp", "zfs holds -Hp tank/backups/alice@s1", true, false, ""},
 		{"reject_holds_multi_target", "zfs holds tank/backups/alice@s1 tank/backups/alice@s2", true, false, ""},
 		{"reject_holds_outside", "zfs holds -H tank/backups/bob@s1", true, false, ""},
 		{"reject_send_bad_flag", "zfs send -D tank/backups/alice@s1", true, false, ""},
 		{"reject_send_non_snap", "zfs send tank/backups/alice", true, false, ""},
+		{"reject_send_bookmark_target", "zfs send tank/backups/alice#bm1", true, false, ""},
+		{"reject_send_bookmark_with_I", "zfs send -I tank/backups/alice#bm1 tank/backups/alice@s2", true, false, ""},
+		{"reject_send_bookmark_outside", "zfs send -i tank/backups/bob#bm1 tank/backups/alice@s2", true, false, ""},
 		{"reject_send_bad_incr_base", "zfs send -i tank/backups/bob@s1 tank/backups/alice@s2", true, false, ""},
 		{"reject_send_multi_target", "zfs send tank/backups/alice@s1 tank/backups/alice@s2", true, false, ""},
 		{"reject_send_dangling_i", "zfs send -i", true, false, ""},
 		{"reject_bad_snap_chars", "zfs holds tank/backups/alice@s1/bad", true, false, ""},
 		{"reject_trailing_slash", "zfs list tank/backups/alice/", true, false, ""},
+		{"reject_unterminated_quote", "zfs list 'tank/backups/alice", true, false, ""},
+		{"reject_empty_quote", "zfs list ''", true, false, ""},
+		{"reject_echo_with_arg", "echo -n hello", true, false, ""},
 	}
 
 	for _, tc := range cases {
@@ -126,10 +177,21 @@ func TestParseAllowedCommand(t *testing.T) {
 		})
 	}
 
-	// Ensure `-u` is automatically injected into zfs receive if omitted by sender.
+	// Ensure `-u` is automatically injected into zfs receive and `--` precedes positional targets across all subcommands.
 	spec, err := parseAllowedCommand("zfs recv -F tank/backups/alice", prefix, true)
-	if err != nil || len(spec.Args) < 2 || spec.Args[1] != "-u" {
-		t.Fatalf("expected forced -u on recv args, got %+v err=%v", spec, err)
+	if err != nil || len(spec.Args) < 4 || spec.Args[1] != "-u" || !slices.Equal(spec.Args[len(spec.Args)-2:], []string{"--", "tank/backups/alice"}) {
+		t.Fatalf("expected forced -u and '--' on recv args, got %+v err=%v", spec, err)
+	}
+	for _, cmd := range []string{
+		"zfs list -Hp tank/backups/alice",
+		"zfs get -H -o value used tank/backups/alice",
+		"zfs holds -Hr tank/backups/alice@s1",
+		"zfs send -w -i tank/backups/alice#bm1 tank/backups/alice@s2",
+	} {
+		sp, err := parseAllowedCommand(cmd, prefix, true)
+		if err != nil || !slices.Contains(sp.Args, "--") {
+			t.Fatalf("expected '--' in %q args, got %+v err=%v", cmd, sp, err)
+		}
 	}
 	if datasetInPrefix("tank/backups/alice@s1", prefix, false) {
 		t.Fatal("expected snapshot rejection when allowSnap=false")
@@ -143,6 +205,14 @@ func TestParseAllowedCommand(t *testing.T) {
 	if isSafeReceiveOption("noequals") {
 		t.Fatal("expected missing '=' rejection")
 	}
+	for _, goodOpt := range []string{
+		"compression=zstd-fast-1000", "compression=gzip-9", "recordsize=16M",
+		"xattr=dir", "acltype=nfsv4", "dnodesize=16k", "atime=on", "relatime=off",
+	} {
+		if !isSafeReceiveOption(goodOpt) {
+			t.Fatalf("expected %q to be allowed", goodOpt)
+		}
+	}
 }
 
 func TestRunQuotaEnforcementMidStreamAndReceipts(t *testing.T) {
@@ -151,7 +221,7 @@ func TestRunQuotaEnforcementMidStreamAndReceipts(t *testing.T) {
 		t.Fatal("expected invalid prefix error")
 	}
 
-	// command -v and uname fast paths
+	// command -v, uname, and echo -n fast paths
 	stdout.Reset()
 	if err := run(config{DatasetPrefix: "tank/backups/alice", OriginalCmd: "command -v zstd"}, strings.NewReader(""), &stdout, &stderr, &fakeRunner{}); err != nil || strings.TrimSpace(stdout.String()) != "zstd" {
 		t.Fatalf("command -v failed: out=%q err=%v", stdout.String(), err)
@@ -159,6 +229,23 @@ func TestRunQuotaEnforcementMidStreamAndReceipts(t *testing.T) {
 	stdout.Reset()
 	if err := run(config{DatasetPrefix: "tank/backups/alice", OriginalCmd: "uname -s"}, strings.NewReader(""), &stdout, &stderr, &fakeRunner{}); err != nil || strings.TrimSpace(stdout.String()) != "Linux" {
 		t.Fatalf("uname failed: out=%q err=%v", stdout.String(), err)
+	}
+	stdout.Reset()
+	if err := run(config{DatasetPrefix: "tank/backups/alice", OriginalCmd: "echo -n"}, strings.NewReader(""), &stdout, &stderr, &fakeRunner{}); err != nil || stdout.Len() != 0 {
+		t.Fatalf("echo -n failed: out=%q err=%v", stdout.String(), err)
+	}
+
+	// zfs recv -A skips quota check even when over quota or query fails
+	frAbort := &fakeRunner{usedOut: "999999\n", usedErr: errors.New("should not be queried")}
+	if err := run(config{
+		DatasetPrefix: "tank/backups/alice",
+		QuotaBytes:    100,
+		OriginalCmd:   "zfs recv -A tank/backups/alice/host1",
+	}, strings.NewReader(""), &stdout, &stderr, frAbort); err != nil {
+		t.Fatalf("zfs recv -A should skip quota check, got %v", err)
+	}
+	if len(frAbort.outputCalls) != 0 || len(frAbort.runCalls) != 1 || !slices.Equal(frAbort.runCalls[0], []string{"zfs", "receive", "-A", "--", "tank/backups/alice/host1"}) {
+		t.Fatalf("unexpected calls for zfs recv -A: output=%v run=%v", frAbort.outputCalls, frAbort.runCalls)
 	}
 
 	// Fail closed if dataset used query fails while --quota-bytes > 0
@@ -213,6 +300,92 @@ func TestRunQuotaEnforcementMidStreamAndReceipts(t *testing.T) {
 	}, strings.NewReader("12345"), &stdout, &stderr, frExact)
 	if err != nil {
 		t.Fatalf("expected exact quota match to succeed, got %v", err)
+	}
+	if len(frExact.outputCalls) != 1 || !slices.Equal(frExact.outputCalls[0], []string{"zfs", "get", "-Hp", "-o", "value", "--", "used", "tank/backups/alice"}) {
+		t.Fatalf("expected '--' in queryDatasetUsed args, got %v", frExact.outputCalls)
+	}
+
+	// Concurrent --quota-bytes receives serialize via flock so the second sees updated usage
+	var usedBytes atomic.Uint64
+	var activeCount atomic.Int32
+	var maxActive atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	concurrentRunner := func() *fakeRunner {
+		return &fakeRunner{
+			onOutput: func(name string, args ...string) ([]byte, error) {
+				return []byte(strconv.FormatUint(usedBytes.Load(), 10) + "\n"), nil
+			},
+			onRun: func(name string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				cur := activeCount.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				defer activeCount.Add(-1)
+
+				firstOnce.Do(func() {
+					close(firstStarted)
+					<-releaseFirst
+				})
+				b, err := io.ReadAll(stdin)
+				if err != nil {
+					return err
+				}
+				usedBytes.Add(uint64(len(b)))
+				return nil
+			},
+		}
+	}
+
+	lockReceiptDir := t.TempDir()
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var o, e bytes.Buffer
+		errs <- run(config{
+			DatasetPrefix: "tank/backups/alice",
+			QuotaBytes:    100,
+			ReceiptDir:    lockReceiptDir,
+			OriginalCmd:   "zfs receive -s tank/backups/alice/host1",
+		}, bytes.NewReader(bytes.Repeat([]byte("A"), 80)), &o, &e, concurrentRunner())
+	}()
+
+	<-firstStarted
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var o, e bytes.Buffer
+		errs <- run(config{
+			DatasetPrefix: "tank/backups/alice",
+			QuotaBytes:    100,
+			ReceiptDir:    lockReceiptDir,
+			OriginalCmd:   "zfs receive -s tank/backups/alice/host2",
+		}, bytes.NewReader(bytes.Repeat([]byte("B"), 50)), &o, &e, concurrentRunner())
+	}()
+
+	time.Sleep(40 * time.Millisecond)
+	close(releaseFirst)
+	wg.Wait()
+	close(errs)
+
+	var okCount, errCount int
+	for rErr := range errs {
+		if rErr == nil {
+			okCount++
+		} else {
+			errCount++
+		}
+	}
+	if maxActive.Load() != 1 || okCount != 1 || errCount != 1 {
+		t.Fatalf("expected serialized quota receives (maxActive=1, ok=1, err=1), got maxActive=%d ok=%d err=%d",
+			maxActive.Load(), okCount, errCount)
 	}
 
 	// Receipt dir error logs warning to stderr instead of failing silently

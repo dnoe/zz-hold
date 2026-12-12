@@ -58,8 +58,8 @@ func TestReconcileHoldAndReleaseRetention(t *testing.T) {
 			"tank/backups/alice@new\t" + strconv.FormatInt(freshTS, 10),
 		}, "\n") + "\n",
 		holdsOut: strings.Join([]string{
-			"tank/backups/alice@old\tzz_immutable\tMon",
-			"tank/backups/alice@already\tzz_immutable\tMon",
+			"tank/backups/alice@old\tzz_immutable\t" + strconv.FormatInt(oldTS, 10),
+			"tank/backups/alice@already\tzz_immutable\t" + strconv.FormatInt(freshTS, 10),
 		}, "\n") + "\n",
 	}
 
@@ -86,7 +86,7 @@ func TestReconcileHoldAndReleaseRetention(t *testing.T) {
 		if line == "zfs release zz_immutable tank/backups/alice@old" {
 			sawRelease = true
 		}
-		if strings.HasPrefix(line, "zfs holds -H tank/backups/alice@old ") {
+		if strings.HasPrefix(line, "zfs holds -Hp -- tank/backups/alice@old ") {
 			sawBatchHolds = true
 		}
 	}
@@ -100,6 +100,53 @@ func TestReconcileBatchingAndEdgeCases(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 	oldTS := now.Add(-72 * time.Hour).Unix()
 	freshTS := now.Add(-1 * time.Hour).Unix()
+
+	t.Run("historical_creation_date_receives_full_hold_retention", func(t *testing.T) {
+		year2020TS := time.Date(2020, 6, 15, 0, 0, 0, 0, time.UTC).Unix()
+		heldRecentlyTS := now.Add(-1 * time.Hour).Unix()
+		heldExpiredTS := now.Add(-25 * time.Hour).Unix()
+
+		// Snapshot created in 2020 that is NOT yet held must still be held immediately,
+		// and a snapshot created in 2020 held 1h ago must NOT be released early.
+		fz := &fakeZFS{
+			listOut: strings.Join([]string{
+				"tank/backups/alice@backdated_unheld\t" + strconv.FormatInt(year2020TS, 10),
+				"tank/backups/alice@backdated_fresh_hold\t" + strconv.FormatInt(year2020TS, 10),
+				"tank/backups/alice@backdated_expired_hold\t" + strconv.FormatInt(year2020TS, 10),
+			}, "\n") + "\n",
+			holdsOut: strings.Join([]string{
+				"tank/backups/alice@backdated_fresh_hold\tzz_immutable\t" + strconv.FormatInt(heldRecentlyTS, 10),
+				"tank/backups/alice@backdated_expired_hold\tzz_immutable\t" + strconv.FormatInt(heldExpiredTS, 10),
+			}, "\n") + "\n",
+		}
+		stats, err := reconcileOnce(context.Background(), holdConfig{
+			RootDataset: "tank/backups",
+			HoldTag:     "zz_immutable",
+			Retention:   24 * time.Hour,
+			ZFSBin:      "zfs",
+		}, fz, now, logger)
+		if err != nil {
+			t.Fatalf("reconcileOnce failed: %v", err)
+		}
+		if stats.Scanned != 3 || stats.Held != 1 || stats.Released != 1 {
+			t.Fatalf("expected Scanned=3 Held=1 Released=1 for historical snapshots, got %+v", stats)
+		}
+
+		var calls []string
+		for _, c := range fz.calls {
+			calls = append(calls, strings.Join(c, " "))
+		}
+		joined := strings.Join(calls, "\n")
+		if !strings.Contains(joined, "zfs hold zz_immutable tank/backups/alice@backdated_unheld") {
+			t.Fatalf("expected backdated unheld snapshot to be held; calls:\n%s", joined)
+		}
+		if strings.Contains(joined, "release zz_immutable tank/backups/alice@backdated_fresh_hold") {
+			t.Fatalf("released backdated snapshot before server-receipt retention elapsed; calls:\n%s", joined)
+		}
+		if !strings.Contains(joined, "zfs release zz_immutable tank/backups/alice@backdated_expired_hold") {
+			t.Fatalf("expected release once server-receipt retention elapsed; calls:\n%s", joined)
+		}
+	})
 
 	t.Run("multi_batch_holds_over_100_snaps", func(t *testing.T) {
 		var listLines []string
@@ -136,7 +183,7 @@ func TestReconcileBatchingAndEdgeCases(t *testing.T) {
 	t.Run("dry_run_hold_and_release", func(t *testing.T) {
 		fz := &fakeZFS{
 			listOut:  "tank/backups@old\t" + strconv.FormatInt(oldTS, 10) + "\ntank/backups@new\t" + strconv.FormatInt(freshTS, 10) + "\n",
-			holdsOut: "tank/backups@old\tzz_immutable\tMon\n",
+			holdsOut: "tank/backups@old\tzz_immutable\t" + strconv.FormatInt(oldTS, 10) + "\n",
 		}
 		stats, err := reconcileOnce(context.Background(), holdConfig{
 			RootDataset: "tank/backups",
@@ -155,7 +202,7 @@ func TestReconcileBatchingAndEdgeCases(t *testing.T) {
 	t.Run("zero_retention_never_releases", func(t *testing.T) {
 		fz := &fakeZFS{
 			listOut:  "tank/backups@ancient\t" + strconv.FormatInt(oldTS, 10) + "\n",
-			holdsOut: "tank/backups@ancient\tzz_immutable\tMon\n",
+			holdsOut: "tank/backups@ancient\tzz_immutable\t" + strconv.FormatInt(oldTS, 10) + "\n",
 		}
 		stats, err := reconcileOnce(context.Background(), holdConfig{
 			RootDataset: "tank/backups",
@@ -194,7 +241,7 @@ func TestReconcileBatchingAndEdgeCases(t *testing.T) {
 
 		fzErr := &fakeZFS{
 			listOut:    "tank/backups@old\t" + strconv.FormatInt(oldTS, 10) + "\ntank/backups@new\t" + strconv.FormatInt(freshTS, 10) + "\n",
-			holdsOut:   "tank/backups@old\tzz\tMon\n",
+			holdsOut:   "tank/backups@old\tzz\t" + strconv.FormatInt(oldTS, 10) + "\n",
 			holdOut:    "permission denied",
 			holdErr:    errors.New("exit 1"),
 			releaseErr: errors.New("busy"),

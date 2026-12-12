@@ -25,18 +25,20 @@ func TestHoldTagIsolationAndRetentionBoundaries(t *testing.T) {
 	fz := &fakeZFS{
 		listOut: strings.Join([]string{
 			"tank/backups@keep_foreign\t" + strconv.FormatInt(atBoundaryKeep, 10),
+			"tank/backups@keep_boundary\t" + strconv.FormatInt(atBoundaryKeep, 10),
 			"tank/backups@release_exact\t" + strconv.FormatInt(atBoundaryRelease, 10),
 			"tank/backups@future_skew\t" + strconv.FormatInt(futureTS, 10),
 			"tank/backups@zero_ts\t0",
 			"tank/backups@bad_ts\tnot_a_number",
 		}, "\n") + "\n",
 		holdsOut: strings.Join([]string{
-			"tank/backups@keep_foreign\tmanual_hold\tMon",
-			"tank/backups@release_exact\tzz_immutable\tMon",
-			"tank/backups@release_exact\tmanual_hold\tMon",
-			"tank/backups@future_skew\tzz_immutable\tMon",
-			"tank/backups@zero_ts\tzz_immutable\tMon",
-			"tank/backups@bad_ts\tzz_immutable\tMon",
+			"tank/backups@keep_foreign\tmanual_hold\t" + strconv.FormatInt(atBoundaryRelease, 10),
+			"tank/backups@keep_boundary\tzz_immutable\t" + strconv.FormatInt(atBoundaryKeep, 10),
+			"tank/backups@release_exact\tzz_immutable\t" + strconv.FormatInt(atBoundaryRelease, 10),
+			"tank/backups@release_exact\tmanual_hold\t" + strconv.FormatInt(atBoundaryRelease, 10),
+			"tank/backups@future_skew\tzz_immutable\t" + strconv.FormatInt(futureTS, 10),
+			"tank/backups@zero_ts\tzz_immutable\t0",
+			"tank/backups@bad_ts\tzz_immutable\tnot_a_number",
 		}, "\n") + "\n",
 	}
 
@@ -48,8 +50,8 @@ func TestHoldTagIsolationAndRetentionBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcileOnce failed: %v", err)
 	}
-	if stats.Scanned != 5 || stats.Held != 1 || stats.Released != 1 {
-		t.Fatalf("boundary stats=%+v, want Scanned=5 Held=1 Released=1", stats)
+	if stats.Scanned != 6 || stats.Held != 1 || stats.Released != 1 {
+		t.Fatalf("boundary stats=%+v, want Scanned=6 Held=1 Released=1", stats)
 	}
 
 	var calls []string
@@ -67,7 +69,7 @@ func TestHoldTagIsolationAndRetentionBoundaries(t *testing.T) {
 	if strings.Contains(joined, "manual_hold") {
 		t.Fatalf("daemon touched foreign hold tag! calls:\n%s", joined)
 	}
-	for _, untouched := range []string{"@future_skew", "@zero_ts", "@bad_ts"} {
+	for _, untouched := range []string{"@keep_boundary", "@future_skew", "@zero_ts", "@bad_ts"} {
 		if strings.Contains(joined, "release zz_immutable tank/backups"+untouched) {
 			t.Fatalf("unexpected release on %s; calls:\n%s", untouched, joined)
 		}
@@ -79,7 +81,7 @@ func TestQueryHeldSnapshotsChunkingOver250(t *testing.T) {
 	for i := 0; i < 255; i++ {
 		snaps = append(snaps, snapshotInfo{Name: fmt.Sprintf("tank/backups@s%03d", i)})
 	}
-	fz := &fakeZFS{holdsOut: "tank/backups@s001\tzz_immutable\tMon\n"}
+	fz := &fakeZFS{holdsOut: "tank/backups@s001\tzz_immutable\t1700000000\n"}
 	held, err := queryHeldSnapshots(context.Background(), fz, "zfs", "zz_immutable", snaps)
 	if err != nil {
 		t.Fatal(err)
@@ -87,11 +89,11 @@ func TestQueryHeldSnapshotsChunkingOver250(t *testing.T) {
 	if fz.holdsCalls.Load() != 3 {
 		t.Fatalf("expected 3 holds calls for 255 snaps (100+100+55), got %d", fz.holdsCalls.Load())
 	}
-	if len(fz.calls[0]) != 103 || len(fz.calls[1]) != 103 || len(fz.calls[2]) != 58 {
+	if len(fz.calls[0]) != 104 || len(fz.calls[1]) != 104 || len(fz.calls[2]) != 59 {
 		t.Fatalf("unexpected batch arg counts: %d %d %d", len(fz.calls[0]), len(fz.calls[1]), len(fz.calls[2]))
 	}
-	if !held["tank/backups@s001"] {
-		t.Fatal("expected s001 in heldSet")
+	if _, ok := held["tank/backups@s001"]; !ok {
+		t.Fatal("expected s001 in heldAtMap")
 	}
 }
 

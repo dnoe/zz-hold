@@ -88,15 +88,27 @@ exit 9
 		t.Fatalf("received stream mismatch: len=%d want=%d err=%v", len(gotRecv), len(payload), err)
 	}
 	loggedArgs, _ := os.ReadFile(argsLog)
-	if !strings.Contains(string(loggedArgs), "receive -u -F tank/backups/alice/nas1") {
-		t.Fatalf("expected forced -u in invoked zfs args, got:\n%s", string(loggedArgs))
+	if !strings.Contains(string(loggedArgs), "receive -u -F -- tank/backups/alice/nas1") {
+		t.Fatalf("expected forced -u and '--' in invoked zfs args, got:\n%s", string(loggedArgs))
 	}
 
 	entries, err := os.ReadDir(receiptDir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("expected receipt file, got %v err=%v", entries, err)
+	if err != nil {
+		t.Fatalf("read receipt dir: %v", err)
 	}
-	rcptRaw, _ := os.ReadFile(filepath.Join(receiptDir, entries[0].Name()))
+	var jsonlFiles []string
+	var lockFiles []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".jsonl") {
+			jsonlFiles = append(jsonlFiles, e.Name())
+		} else if strings.HasSuffix(e.Name(), ".lock") {
+			lockFiles = append(lockFiles, e.Name())
+		}
+	}
+	if len(jsonlFiles) != 1 || len(lockFiles) != 1 {
+		t.Fatalf("expected 1 receipt .jsonl and 1 .lock file, got jsonl=%v lock=%v", jsonlFiles, lockFiles)
+	}
+	rcptRaw, _ := os.ReadFile(filepath.Join(receiptDir, jsonlFiles[0]))
 	var rcpt receipt
 	if err := json.Unmarshal(bytes.TrimSpace(rcptRaw), &rcpt); err != nil {
 		t.Fatalf("decode E2E receipt: %v (%q)", err, string(rcptRaw))
@@ -134,10 +146,23 @@ exit 9
 		t.Fatalf("expected exit code 9 propagation, got %v", err)
 	}
 
-	// 5. command -v zstd & uname -s succeed.
+	// 5. command -v zstd, uname -s, echo -n, and zfs recv -A (over quota) succeed.
 	cmdProbe := exec.Command(bin, commonArgs...)
 	cmdProbe.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=command -v zstd")
 	if pOut, err := cmdProbe.Output(); err != nil || strings.TrimSpace(string(pOut)) != "zstd" {
 		t.Fatalf("command -v failed: out=%q err=%v", string(pOut), err)
+	}
+
+	cmdEcho := exec.Command(bin, commonArgs...)
+	cmdEcho.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=echo -n")
+	if eOut, err := cmdEcho.Output(); err != nil || len(eOut) != 0 {
+		t.Fatalf("echo -n failed: out=%q err=%v", string(eOut), err)
+	}
+
+	_ = os.WriteFile(usedFile, []byte("999999\n"), 0o600)
+	cmdAbort := exec.Command(bin, commonArgs...)
+	cmdAbort.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=zfs recv -A 'tank/backups/alice/nas1'")
+	if aOut, err := cmdAbort.CombinedOutput(); err != nil {
+		t.Fatalf("zfs recv -A over quota failed: err=%v out=%s", err, string(aOut))
 	}
 }

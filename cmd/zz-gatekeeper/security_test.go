@@ -34,7 +34,12 @@ func TestSecurityAdversarialCommands(t *testing.T) {
 		"zfs list tank/backups/alice `id`",
 		"zfs list tank/backups/alice > /tmp/pwn",
 		"zfs list tank/backups/alice < /etc/shadow",
-		`zfs list 'tank/backups/alice'`,
+		`zfs list 'tank/backups/alice`,
+		`zfs list 'tank/backups/alice'extra`,
+		`zfs list tank/'backups'/alice`,
+		`zfs list ''`,
+		`zfs list 'tank/backups/bob'`,
+		`zfs list 'tank/backups/alice; id'`,
 		`zfs list "tank/backups/alice"`,
 		`zfs list tank/backups/alice\`,
 
@@ -85,7 +90,16 @@ func TestSecurityAdversarialCommands(t *testing.T) {
 		"zfs share tank/backups/alice",
 		"zfs upgrade tank/backups/alice",
 
-		// Dangerous -o / -x receive property overrides
+		// Dangerous -o / -x receive property overrides and disallowed get properties
+		"zfs get keylocation tank/backups/alice",
+		"zfs get all tank/backups/alice",
+		"zfs get -o value,bogus used tank/backups/alice",
+		"zfs receive -u -o copies=2 tank/backups/alice",
+		"zfs receive -u -o dedup=on tank/backups/alice",
+		"zfs receive -u -o sync=always tank/backups/alice",
+		"zfs receive -u -o logbias=throughput tank/backups/alice",
+		"zfs receive -u -o primarycache=none tank/backups/alice",
+		"zfs receive -u -o secondarycache=none tank/backups/alice",
 		"zfs receive -u -o mountpoint=/ tank/backups/alice",
 		"zfs receive -u -o mountpoint=/tmp/pwn tank/backups/alice",
 		"zfs receive -u -o canmount=on tank/backups/alice",
@@ -154,10 +168,22 @@ func TestConcurrentReceiptWrites(t *testing.T) {
 	}
 
 	entries, err := os.ReadDir(receiptDir)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("expected 1 receipt JSONL file, got %v err=%v", entries, err)
+	if err != nil {
+		t.Fatalf("read receipt dir: %v", err)
 	}
-	raw, err := os.ReadFile(filepath.Join(receiptDir, entries[0].Name()))
+	var jsonlFiles []string
+	var lockFiles []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".jsonl") {
+			jsonlFiles = append(jsonlFiles, e.Name())
+		} else if strings.HasSuffix(e.Name(), ".lock") {
+			lockFiles = append(lockFiles, e.Name())
+		}
+	}
+	if len(jsonlFiles) != 1 || len(lockFiles) != 1 {
+		t.Fatalf("expected 1 receipt JSONL and 1 .lock file, got jsonl=%v lock=%v", jsonlFiles, lockFiles)
+	}
+	raw, err := os.ReadFile(filepath.Join(receiptDir, jsonlFiles[0]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +234,7 @@ func FuzzParseAllowedCommand(f *testing.F) {
 			return
 		}
 		// Security invariants for any accepted command:
-		if strings.ContainsAny(cmd, ";&|`$><\\'\"") {
+		if strings.ContainsAny(cmd, ";&|`$><\\\"") {
 			t.Fatalf("accepted command with shell metacharacters: %q", cmd)
 		}
 		for i := 0; i < len(cmd); i++ {
@@ -217,15 +243,27 @@ func FuzzParseAllowedCommand(f *testing.F) {
 			}
 		}
 		switch spec.Kind {
-		case "command_v", "uname":
+		case "command_v", "uname", "echo_n":
 			return
 		case "zfs_receive":
 			if !spec.IsReceive || !slices.Contains(spec.Args, "-u") {
 				t.Fatalf("zfs_receive missing IsReceive or forced -u: %+v", spec)
 			}
+		case "zfs_receive_abort":
+			if spec.IsReceive || !slices.Contains(spec.Args, "-A") {
+				t.Fatalf("zfs_receive_abort invalid spec: %+v", spec)
+			}
 		case "zfs_send":
 			if !allowSend {
 				t.Fatalf("accepted zfs_send while allowSend=false: %q", cmd)
+			}
+		}
+		if !slices.Contains(spec.Args, "--") {
+			t.Fatalf("accepted zfs command missing '--' separator: %+v", spec)
+		}
+		for _, a := range spec.Args {
+			if strings.Contains(a, "'") {
+				t.Fatalf("accepted zfs arg still contains single quote: %q", a)
 			}
 		}
 		ds, _, _ := strings.Cut(spec.Target, "@")
@@ -275,7 +313,9 @@ func FuzzIsSafeReceiveOption(f *testing.F) {
 		if (prop == "mountpoint" && val != "none") ||
 			(prop == "canmount" && val != "off") ||
 			(prop == "readonly" && val != "on") ||
-			prop == "exec" || prop == "setuid" || prop == "devices" || prop == "quota" {
+			prop == "exec" || prop == "setuid" || prop == "devices" || prop == "quota" ||
+			prop == "copies" || prop == "dedup" || prop == "sync" ||
+			prop == "logbias" || prop == "primarycache" || prop == "secondarycache" {
 			t.Fatalf("accepted dangerous receive property: %q", opt)
 		}
 	})

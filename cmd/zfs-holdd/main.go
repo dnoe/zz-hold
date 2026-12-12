@@ -4,9 +4,9 @@
 // but can never destroy or roll back locked snapshots even if compromised.
 //
 // When a non-zero --retention duration is configured, zfs-holdd only calls
-// `zfs release` on snapshots whose ZFS creation timestamp is older than the
-// retention window, allowing scheduled pruning without weakening immutability
-// during the lock period.
+// `zfs release` on snapshots whose hold placement timestamp (`zfs holds -Hp`)
+// is older than the retention window, allowing scheduled pruning without
+// weakening immutability during the lock period (even for backdated snapshots).
 package main
 
 import (
@@ -185,32 +185,13 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 		return stats, nil
 	}
 
-	heldSet, err := queryHeldSnapshots(ctx, r, cfg.ZFSBin, cfg.HoldTag, snaps)
+	heldAtMap, err := queryHeldSnapshots(ctx, r, cfg.ZFSBin, cfg.HoldTag, snaps)
 	if err != nil {
 		return stats, err
 	}
 
 	for _, snap := range snaps {
-		age := now.Sub(snap.CreatedAt)
-		expired := cfg.Retention > 0 && !snap.CreatedAt.IsZero() && age >= cfg.Retention
-		isHeld := heldSet[snap.Name]
-
-		if expired {
-			if isHeld {
-				if cfg.DryRun {
-					logger.Info("dry-run: would release expired hold", "snapshot", snap.Name, "tag", cfg.HoldTag, "age", age.Round(time.Second))
-					stats.Released++
-					continue
-				}
-				if out, err := r.Output(ctx, cfg.ZFSBin, "release", cfg.HoldTag, snap.Name); err != nil {
-					logger.Warn("zfs release failed", "snapshot", snap.Name, "err", err, "out", strings.TrimSpace(string(out)))
-					continue
-				}
-				stats.Released++
-			}
-			continue
-		}
-
+		heldAt, isHeld := heldAtMap[snap.Name]
 		if !isHeld {
 			if cfg.DryRun {
 				logger.Info("dry-run: would place hold", "snapshot", snap.Name, "tag", cfg.HoldTag)
@@ -227,20 +208,38 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 				continue
 			}
 			stats.Held++
+			continue
+		}
+
+		if cfg.Retention > 0 && !heldAt.IsZero() {
+			age := now.Sub(heldAt)
+			if age >= cfg.Retention {
+				if cfg.DryRun {
+					logger.Info("dry-run: would release expired hold", "snapshot", snap.Name, "tag", cfg.HoldTag, "age", age.Round(time.Second))
+					stats.Released++
+					continue
+				}
+				if out, err := r.Output(ctx, cfg.ZFSBin, "release", cfg.HoldTag, snap.Name); err != nil {
+					logger.Warn("zfs release failed", "snapshot", snap.Name, "err", err, "out", strings.TrimSpace(string(out)))
+					continue
+				}
+				stats.Released++
+			}
 		}
 	}
 
 	return stats, nil
 }
 
-// queryHeldSnapshots queries `zfs holds -H` in explicit snapshot batches because
-// OpenZFS requires snapshot names containing '@' rather than a filesystem root.
-func queryHeldSnapshots(ctx context.Context, r zfsRunner, zfsBin, holdTag string, snaps []snapshotInfo) (map[string]bool, error) {
-	heldSet := make(map[string]bool)
+// queryHeldSnapshots queries `zfs holds -Hp --` in explicit snapshot batches because
+// OpenZFS requires snapshot names containing '@' rather than a filesystem root,
+// and `-p` outputs the exact Unix epoch timestamp when this server placed the hold.
+func queryHeldSnapshots(ctx context.Context, r zfsRunner, zfsBin, holdTag string, snaps []snapshotInfo) (map[string]time.Time, error) {
+	heldAtMap := make(map[string]time.Time)
 	for i := 0; i < len(snaps); i += holdsBatchSize {
 		end := min(i+holdsBatchSize, len(snaps))
-		args := make([]string, 0, 2+end-i)
-		args = append(args, "holds", "-H")
+		args := make([]string, 0, 3+end-i)
+		args = append(args, "holds", "-Hp", "--")
 		for _, sn := range snaps[i:end] {
 			args = append(args, sn.Name)
 		}
@@ -251,11 +250,17 @@ func queryHeldSnapshots(ctx context.Context, r zfsRunner, zfsBin, holdTag string
 		for _, line := range strings.Split(string(holdsOut), "\n") {
 			fields := strings.Fields(line)
 			if len(fields) >= 2 && fields[1] == holdTag {
-				heldSet[fields[0]] = true
+				var heldAt time.Time
+				if len(fields) >= 3 {
+					if ts, err := strconv.ParseInt(fields[2], 10, 64); err == nil && ts > 0 {
+						heldAt = time.Unix(ts, 0).UTC()
+					}
+				}
+				heldAtMap[fields[0]] = heldAt
 			}
 		}
 	}
-	return heldSet, nil
+	return heldAtMap, nil
 }
 
 func parseSnapshotList(raw string) []snapshotInfo {

@@ -43,7 +43,7 @@ func TestHolddE2EOnceAndDaemonSignalShutdown(t *testing.T) {
 	snapsFile := filepath.Join(dir, "snaps.txt")
 	holdsFile := filepath.Join(dir, "holds.txt")
 	_ = os.WriteFile(snapsFile, []byte("tank/backups/alice@fresh\t"+freshTS+"\ntank/backups/alice@old\t"+expiredTS+"\n"), 0o600)
-	_ = os.WriteFile(holdsFile, []byte("tank/backups/alice@old\tzz_immutable\tMon\n"), 0o600)
+	_ = os.WriteFile(holdsFile, []byte("tank/backups/alice@old\tzz_immutable\t"+expiredTS+"\n"), 0o600)
 
 	fakeZFS := filepath.Join(dir, "fake-zfs")
 	script := `#!/bin/sh
@@ -58,7 +58,7 @@ case "$cmd" in
     ;;
   hold)
     tag="$1"; snap="$2"
-    printf '%s\t%s\tNow\n' "$snap" "$tag" >> "` + holdsFile + `"
+    printf '%s\t%s\t%s\n' "$snap" "$tag" "$(date +%s)" >> "` + holdsFile + `"
     ;;
   release)
     tag="$1"; snap="$2"
