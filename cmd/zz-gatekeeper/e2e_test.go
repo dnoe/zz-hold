@@ -146,11 +146,18 @@ exit 9
 		t.Fatalf("expected exit code 9 propagation, got %v", err)
 	}
 
-	// 5. command -v zstd, uname -s, echo -n, and zfs recv -A (over quota) succeed.
+	// 5. command -v zstd exits 1 (empty), command -v zfs exits 0, echo -n exits 0, and zfs recv -A (over quota) succeeds.
 	cmdProbe := exec.Command(bin, commonArgs...)
 	cmdProbe.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=command -v zstd")
-	if pOut, err := cmdProbe.Output(); err != nil || strings.TrimSpace(string(pOut)) != "zstd" {
-		t.Fatalf("command -v failed: out=%q err=%v", string(pOut), err)
+	pOut, err := cmdProbe.Output()
+	if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 || len(pOut) != 0 {
+		t.Fatalf("expected exit 1 and empty stdout for command -v zstd: out=%q err=%v", string(pOut), err)
+	}
+
+	cmdProbeZFS := exec.Command(bin, commonArgs...)
+	cmdProbeZFS.Env = append(os.Environ(), "SSH_ORIGINAL_COMMAND=command -v zfs")
+	if zOut, err := cmdProbeZFS.Output(); err != nil || strings.TrimSpace(string(zOut)) != fakeZFS {
+		t.Fatalf("command -v zfs failed: out=%q err=%v", string(zOut), err)
 	}
 
 	cmdEcho := exec.Command(bin, commonArgs...)

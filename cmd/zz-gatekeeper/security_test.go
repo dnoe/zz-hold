@@ -90,10 +90,17 @@ func TestSecurityAdversarialCommands(t *testing.T) {
 		"zfs share tank/backups/alice",
 		"zfs upgrade tank/backups/alice",
 
-		// Dangerous -o / -x receive property overrides and disallowed get properties
+		// Dangerous -o / -x receive property overrides and disallowed get/list properties
 		"zfs get keylocation tank/backups/alice",
 		"zfs get all tank/backups/alice",
 		"zfs get -o value,bogus used tank/backups/alice",
+		"zfs list -H -o keylocation tank/backups/alice",
+		"zfs list -H -o all tank/backups/alice",
+		"zfs list -H -o custom:secret tank/backups/alice",
+		"zfs list -s keylocation tank/backups/alice",
+		"zfs list -S keylocation tank/backups/alice",
+		"zfs list -t bogus tank/backups/alice",
+		"zfs list -d -1 tank/backups/alice",
 		"zfs receive -u -o copies=2 tank/backups/alice",
 		"zfs receive -u -o dedup=on tank/backups/alice",
 		"zfs receive -u -o sync=always tank/backups/alice",
@@ -243,7 +250,7 @@ func FuzzParseAllowedCommand(f *testing.F) {
 			}
 		}
 		switch spec.Kind {
-		case "command_v", "uname", "echo_n":
+		case "command_v", "uname", "echo_n", "exit":
 			return
 		case "zfs_receive":
 			if !spec.IsReceive || !slices.Contains(spec.Args, "-u") {

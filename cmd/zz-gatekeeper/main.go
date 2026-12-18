@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,6 +33,10 @@ import (
 )
 
 const defaultLogDir = "/var/lib/zz-hold/receipts"
+
+type probeNotFoundError struct{}
+
+func (probeNotFoundError) Error() string { return "" }
 
 type config struct {
 	DatasetPrefix string
@@ -78,7 +83,21 @@ func runCLI(args []string, envOrigCmd string, stdin io.Reader, stdout, stderr io
 		return 2
 	}
 
+	receiptDirSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "receipt-dir" {
+			receiptDirSet = true
+		}
+	})
+	if !receiptDirSet {
+		cfg.ReceiptDir = resolveDefaultReceiptDir()
+	}
+
 	if err := run(cfg, stdin, stdout, stderr, r); err != nil {
+		var pnf probeNotFoundError
+		if errors.As(err, &pnf) {
+			return 1
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
 			return exitErr.ExitCode()
@@ -87,6 +106,70 @@ func runCLI(args []string, envOrigCmd string, stdin io.Reader, stdout, stderr io
 		return 1
 	}
 	return 0
+}
+
+func resolveDefaultReceiptDir() string {
+	if isDirWritable(defaultLogDir) {
+		return defaultLogDir
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".zz-gatekeeper")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("zz-gatekeeper-%d", os.Getuid()))
+}
+
+func isDirWritable(dir string) bool {
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	f, err := os.CreateTemp(dir, ".zz-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func resolveZFSBin(configured string) string {
+	if configured != "" && configured != "zfs" {
+		return configured
+	}
+	if p, err := exec.LookPath("zfs"); err == nil && p != "" {
+		return p
+	}
+	for _, cand := range []string{"/usr/sbin/zfs", "/sbin/zfs"} {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return "zfs"
+}
+
+func hostKernelName() string {
+	if out, err := exec.Command("uname", "-s").Output(); err == nil {
+		if s := strings.TrimSpace(string(out)); s != "" {
+			return s
+		}
+	}
+	switch runtime.GOOS {
+	case "linux":
+		return "Linux"
+	case "darwin":
+		return "Darwin"
+	case "freebsd":
+		return "FreeBSD"
+	case "openbsd":
+		return "OpenBSD"
+	case "netbsd":
+		return "NetBSD"
+	case "illumos", "solaris":
+		return "SunOS"
+	default:
+		return runtime.GOOS
+	}
 }
 
 type runner interface {
@@ -124,6 +207,9 @@ func run(cfg config, stdin io.Reader, stdout, stderr io.Writer, r runner) error 
 	if cfg.ZFSBin == "" {
 		cfg.ZFSBin = "zfs"
 	}
+	if _, isExec := r.(execRunner); isExec {
+		cfg.ZFSBin = resolveZFSBin(cfg.ZFSBin)
+	}
 
 	spec, err := parseAllowedCommand(cfg.OriginalCmd, prefix, cfg.AllowSend)
 	if err != nil {
@@ -151,15 +237,18 @@ func run(cfg config, stdin io.Reader, stdout, stderr io.Writer, r runner) error 
 	}
 
 	if spec.Kind == "command_v" {
-		// Minimal probe support for `syncoid` / `sanoid` tooling checking available compressors.
-		_, _ = fmt.Fprintln(stdout, spec.Target)
-		return nil
+		if spec.Target == "zfs" {
+			_, _ = fmt.Fprintln(stdout, resolveZFSBin(cfg.ZFSBin))
+			return nil
+		}
+		// Exit 1 (empty stdout) for optional compressor/mbuffer probes so syncoid omits remote pipes.
+		return probeNotFoundError{}
 	}
 	if spec.Kind == "uname" {
-		_, _ = fmt.Fprintln(stdout, "Linux")
+		_, _ = fmt.Fprintln(stdout, hostKernelName())
 		return nil
 	}
-	if spec.Kind == "echo_n" {
+	if spec.Kind == "echo_n" || spec.Kind == "exit" {
 		return nil
 	}
 
@@ -250,6 +339,11 @@ func (c *limitedCountingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func receiptNamespace(prefix string) string {
+	sum := sha256.Sum256([]byte(prefix))
+	return fmt.Sprintf("uid-%d-%s", os.Getuid(), hex.EncodeToString(sum[:8]))
+}
+
 func writeReceipt(dir string, rcpt receipt, stderr io.Writer) {
 	b, err := json.Marshal(rcpt)
 	if err != nil {
@@ -264,8 +358,9 @@ func writeReceipt(dir string, rcpt receipt, stderr io.Writer) {
 		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper warning: mkdir receipt dir %s: %v\n", dir, err)
 		return
 	}
-	p := filepath.Join(dir, time.Now().UTC().Format("2006-01-02")+".jsonl")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	ns := receiptNamespace(rcpt.DatasetPrefix)
+	p := filepath.Join(dir, ns+"-"+time.Now().UTC().Format("2006-01-02")+".jsonl")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "zz-gatekeeper warning: open receipt %s: %v\n", p, err)
 		return
@@ -278,15 +373,16 @@ func writeReceipt(dir string, rcpt receipt, stderr io.Writer) {
 
 func acquireQuotaLock(receiptDir, prefix string) (func(), error) {
 	lockDir := receiptDir
+	dirMode := os.FileMode(0o750)
 	if lockDir == "" {
-		lockDir = os.TempDir()
+		lockDir = filepath.Join(os.TempDir(), fmt.Sprintf("zz-gatekeeper-%d", os.Getuid()))
+		dirMode = 0o700
 	}
-	if err := os.MkdirAll(lockDir, 0o750); err != nil {
+	if err := os.MkdirAll(lockDir, dirMode); err != nil {
 		return nil, fmt.Errorf("mkdir lock dir %s: %w", lockDir, err)
 	}
-	sum := sha256.Sum256([]byte(prefix))
-	lockPath := filepath.Join(lockDir, hex.EncodeToString(sum[:])+".lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o640)
+	lockPath := filepath.Join(lockDir, receiptNamespace(prefix)+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
@@ -424,6 +520,8 @@ func parseAllowedCommand(raw, datasetPrefix string, allowSend bool) (*commandSpe
 		}
 	}
 	raw = strings.TrimSpace(raw)
+	raw = strings.TrimSuffix(raw, " 2>&1")
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, errors.New("empty SSH_ORIGINAL_COMMAND")
 	}
@@ -443,7 +541,7 @@ func parseAllowedCommand(raw, datasetPrefix string, allowSend bool) (*commandSpe
 	if len(tokens) == 3 && !tokens[0].quoted && tokens[0].val == "command" && !tokens[1].quoted && tokens[1].val == "-v" {
 		tool := tokens[2].val
 		switch tool {
-		case "lzop", "zstd", "gzip", "pigz", "xz", "mbuffer":
+		case "zfs", "lzop", "zstd", "gzip", "pigz", "xz", "mbuffer":
 			return &commandSpec{Kind: "command_v", Target: tool}, nil
 		default:
 			return nil, fmt.Errorf("disallowed capability probe %q", tool)
@@ -455,6 +553,9 @@ func parseAllowedCommand(raw, datasetPrefix string, allowSend bool) (*commandSpe
 	}
 	if len(tokens) == 2 && !tokens[0].quoted && tokens[0].val == "echo" && !tokens[1].quoted && tokens[1].val == "-n" {
 		return &commandSpec{Kind: "echo_n"}, nil
+	}
+	if len(tokens) == 1 && !tokens[0].quoted && tokens[0].val == "exit" {
+		return &commandSpec{Kind: "exit"}, nil
 	}
 
 	if len(tokens) < 2 {
@@ -539,7 +640,7 @@ func validateReceive(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 				hasUnmounted = true
 				hasNonAbortFlag = true
 				flagArgs = append(flagArgs, tok.val)
-			case "-v", "-n":
+			case "-v", "-n", "-P":
 				flagArgs = append(flagArgs, tok.val)
 			case "-s", "-d", "-e", "-F", "-h":
 				hasNonAbortFlag = true
@@ -599,16 +700,16 @@ func validateList(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 		return nil, err
 	}
 	var flagArgs []string
-	var target string
-	expectVal := false
+	var targets []string
+	expectFlag := ""
 	endOfFlags := false
 	for _, tok := range args {
-		if expectVal {
-			if !isSafePropertyOrValue(tok.val) {
-				return nil, fmt.Errorf("invalid list option value %q", tok.val)
+		if expectFlag != "" {
+			if err := validateListFlagValue(expectFlag, tok.val); err != nil {
+				return nil, err
 			}
 			flagArgs = append(flagArgs, tok.val)
-			expectVal = false
+			expectFlag = ""
 			continue
 		}
 		if !endOfFlags && !tok.quoted && tok.val == "--" {
@@ -621,28 +722,31 @@ func validateList(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 				flagArgs = append(flagArgs, tok.val)
 			case "-t", "-o", "-d", "-s", "-S":
 				flagArgs = append(flagArgs, tok.val)
-				expectVal = true
+				expectFlag = tok.val
 			default:
 				return nil, fmt.Errorf("list flag %q not permitted", tok.val)
 			}
 			continue
 		}
-		if target != "" {
-			return nil, errors.New("multiple dataset targets in zfs list")
-		}
-		target = tok.val
+		targets = append(targets, tok.val)
 	}
-	if expectVal {
+	if expectFlag != "" {
 		return nil, errors.New("dangling flag in zfs list")
 	}
-	if !datasetInPrefix(target, prefix, true) {
-		return nil, fmt.Errorf("list target %q outside prefix %q", target, prefix)
+	if len(targets) == 0 {
+		targets = []string{prefix}
 	}
-	outArgs := make([]string, 0, 3+len(flagArgs))
+	for _, tgt := range targets {
+		if !datasetInPrefix(tgt, prefix, true) {
+			return nil, fmt.Errorf("list target %q outside prefix %q", tgt, prefix)
+		}
+	}
+	outArgs := make([]string, 0, 2+len(flagArgs)+len(targets))
 	outArgs = append(outArgs, "list")
 	outArgs = append(outArgs, flagArgs...)
-	outArgs = append(outArgs, "--", target)
-	return &commandSpec{Kind: "zfs_list", Args: outArgs, Target: target}, nil
+	outArgs = append(outArgs, "--")
+	outArgs = append(outArgs, targets...)
+	return &commandSpec{Kind: "zfs_list", Args: outArgs, Target: targets[0]}, nil
 }
 
 func validateGet(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
@@ -650,8 +754,8 @@ func validateGet(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(args) < 2 {
-		return nil, errors.New("zfs get requires property and dataset")
+	if len(args) < 1 {
+		return nil, errors.New("zfs get requires property")
 	}
 	var flagArgs []string
 	var positional []string
@@ -684,20 +788,27 @@ func validateGet(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 		}
 		positional = append(positional, tok.val)
 	}
-	if expectFlag != "" || len(positional) != 2 {
-		return nil, errors.New("zfs get must specify property list and one target dataset")
+	if expectFlag != "" || len(positional) < 1 {
+		return nil, errors.New("zfs get must specify property list")
 	}
 	if !isSafeGetProperties(positional[0]) {
 		return nil, fmt.Errorf("invalid or disallowed zfs get property %q", positional[0])
 	}
-	if !datasetInPrefix(positional[1], prefix, true) {
-		return nil, fmt.Errorf("get target %q outside prefix %q", positional[1], prefix)
+	targets := positional[1:]
+	if len(targets) == 0 {
+		targets = []string{prefix}
 	}
-	outArgs := make([]string, 0, 4+len(flagArgs))
+	for _, tgt := range targets {
+		if !datasetInPrefix(tgt, prefix, true) {
+			return nil, fmt.Errorf("get target %q outside prefix %q", tgt, prefix)
+		}
+	}
+	outArgs := make([]string, 0, 3+len(flagArgs)+len(targets))
 	outArgs = append(outArgs, "get")
 	outArgs = append(outArgs, flagArgs...)
-	outArgs = append(outArgs, "--", positional[0], positional[1])
-	return &commandSpec{Kind: "zfs_get", Args: outArgs, Target: positional[1]}, nil
+	outArgs = append(outArgs, "--", positional[0])
+	outArgs = append(outArgs, targets...)
+	return &commandSpec{Kind: "zfs_get", Args: outArgs, Target: targets[0]}, nil
 }
 
 func validateHolds(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
@@ -714,7 +825,7 @@ func validateHolds(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 			continue
 		}
 		if !endOfFlags && !tok.quoted && strings.HasPrefix(tok.val, "-") {
-			if tok.val != "-H" && tok.val != "-r" {
+			if tok.val != "-H" && tok.val != "-p" && tok.val != "-r" {
 				return nil, fmt.Errorf("holds flag %q not permitted", tok.val)
 			}
 			flagArgs = append(flagArgs, tok.val)
@@ -747,8 +858,10 @@ func validateSend(rawArgs []cmdToken, prefix string) (*commandSpec, error) {
 	endOfFlags := false
 	for _, tok := range args {
 		if expectIncremental != "" {
-			validSnap := datasetInPrefix(tok.val, prefix, true) && strings.Contains(tok.val, "@")
-			validBookmark := expectIncremental == "-i" && bookmarkInPrefix(tok.val, prefix)
+			validSnap := (datasetInPrefix(tok.val, prefix, true) && strings.Contains(tok.val, "@")) ||
+				(strings.HasPrefix(tok.val, "@") && isSafeSnapName(tok.val[1:]))
+			validBookmark := expectIncremental == "-i" &&
+				(bookmarkInPrefix(tok.val, prefix) || (strings.HasPrefix(tok.val, "#") && isSafeSnapName(tok.val[1:])))
 			if !validSnap && !validBookmark {
 				return nil, fmt.Errorf("incremental base %q invalid or outside prefix", tok.val)
 			}
@@ -799,7 +912,7 @@ func bookmarkInPrefix(target, prefix string) bool {
 		return false
 	}
 	ds, bm, ok := strings.Cut(target, "#")
-	if !ok || !isSafeNameSegment(bm) || !isSafeDatasetPath(ds) {
+	if !ok || !isSafeSnapName(bm) || !isSafeDatasetPath(ds) {
 		return false
 	}
 	return ds == prefix || strings.HasPrefix(ds, prefix+"/")
@@ -815,7 +928,7 @@ func datasetInPrefix(target, prefix string, allowSnap bool) bool {
 			return false
 		}
 		snap := target[idx+1:]
-		if !isSafeNameSegment(snap) {
+		if !isSafeSnapName(snap) {
 			return false
 		}
 		ds = target[:idx]
@@ -853,6 +966,21 @@ func isSafeNameSegment(s string) bool {
 	return true
 }
 
+// isSafeSnapName allows '+' in addition to dataset segment characters for UTC+ timezone offsets.
+func isSafeSnapName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == ':' || c == '+') {
+			return false
+		}
+	}
+	return true
+}
+
 func isSafePropertyOrValue(s string) bool {
 	if s == "" {
 		return false
@@ -866,6 +994,41 @@ func isSafePropertyOrValue(s string) bool {
 	}
 	return true
 }
+
+func validateListFlagValue(flag, val string) error {
+	switch flag {
+	case "-o":
+		if !isAllowedCommaList(val, safeListProperties) {
+			return fmt.Errorf("invalid or disallowed list -o property %q", val)
+		}
+	case "-s", "-S":
+		if !safeListProperties[val] {
+			return fmt.Errorf("invalid or disallowed list %s sort property %q", flag, val)
+		}
+	case "-t":
+		if !isAllowedCommaList(val, safeGetDatasetTypes) {
+			return fmt.Errorf("invalid list -t types %q", val)
+		}
+	case "-d":
+		if val == "" {
+			return errors.New("empty list -d depth")
+		}
+		for i := 0; i < len(val); i++ {
+			if val[i] < '0' || val[i] > '9' {
+				return fmt.Errorf("invalid list -d depth %q", val)
+			}
+		}
+		d, err := strconv.Atoi(val)
+		if err != nil || d < 0 || d > 64 {
+			return fmt.Errorf("invalid list -d depth %q (must be 0..64)", val)
+		}
+	default:
+		return fmt.Errorf("unexpected list flag %q", flag)
+	}
+	return nil
+}
+
+var safeListProperties = safeGetProperties
 
 func validateGetFlagValue(flag, val string) error {
 	switch flag {
@@ -1097,8 +1260,8 @@ func isValidCompression(val string) bool {
 func isSafeStripProp(prop string) bool {
 	switch prop {
 	case "mountpoint", "canmount", "sharenfs", "sharesmb", "quota", "refquota",
-		"reservation", "refreservation", "compression", "atime", "recordsize",
-		"volblocksize", "readonly":
+		"reservation", "refreservation", "compression", "atime", "relatime",
+		"recordsize", "volblocksize", "readonly", "xattr", "acltype", "dnodesize":
 		return true
 	default:
 		return false

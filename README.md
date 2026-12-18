@@ -45,12 +45,13 @@ go build -o /usr/local/bin/zfs-holdd ./cmd/zfs-holdd
 
 ## Quick Setup on the Backup Target
 
-1. **Create an unprivileged replication user and ZFS dataset:**
+1. **Create an unprivileged replication group, user, and ZFS dataset:**
 
    ```bash
+   groupadd --system zfsbackup
    zfs create -p -o mountpoint=none -o canmount=off tank/backups/alice
-   useradd -r -m -s /bin/sh zz-alice
-   zfs allow -u zz-alice create,mount,receive,send tank/backups/alice
+   useradd -r -m -G zfsbackup -s /bin/sh zz-alice
+   zfs allow -u zz-alice create,mount,receive,send,compression,mountpoint,canmount,readonly,atime,relatime,recordsize,xattr,acltype,dnodesize tank/backups/alice
    # Note: omit `destroy` and `rollback` from `zfs allow`!
    ```
 
@@ -59,6 +60,8 @@ go build -o /usr/local/bin/zfs-holdd ./cmd/zfs-holdd
    ```text
    command="/usr/local/bin/zz-gatekeeper --dataset-prefix=tank/backups/alice --quota-bytes=1099511627776",restrict ssh-ed25519 AAAA... alice-nas
    ```
+
+   > `zz-gatekeeper` writes `0600` per-user, per-dataset-prefix `.lock` and `.jsonl` receipts under `~/.zz-gatekeeper` automatically when `/var/lib/zz-hold/receipts` is not provisioned (or pass `--receipt-dir=/var/lib/zz-hold/receipts/alice` for an admin-owned per-user directory).
 
 3. **Run `zfs-holdd` as `root` via systemd:**
 
