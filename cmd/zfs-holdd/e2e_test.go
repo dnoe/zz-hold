@@ -57,10 +57,12 @@ case "$cmd" in
     cat "` + holdsFile + `"
     ;;
   hold)
+    [ "$1" = "--" ] && shift
     tag="$1"; snap="$2"
     printf '%s\t%s\t%s\n' "$snap" "$tag" "$(date +%s)" >> "` + holdsFile + `"
     ;;
   release)
+    [ "$1" = "--" ] && shift
     tag="$1"; snap="$2"
     grep -v "^${snap}	${tag}	" "` + holdsFile + `" > "` + holdsFile + `.tmp" || true
     mv "` + holdsFile + `.tmp" "` + holdsFile + `"

@@ -25,7 +25,10 @@ import (
 	"time"
 )
 
-const holdsBatchSize = 100
+const (
+	holdsBatchSize        = 100
+	defaultZFSCmdTimeout  = 30 * time.Second
+)
 
 type holdConfig struct {
 	RootDataset string
@@ -43,8 +46,12 @@ type zfsRunner interface {
 
 type osZFSRunner struct{}
 
+var zfsCmdTimeout = defaultZFSCmdTimeout
+
 func (osZFSRunner) Output(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	cctx, cancel := context.WithTimeout(ctx, zfsCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(cctx, name, args...).CombinedOutput()
 }
 
 type snapshotInfo struct {
@@ -175,7 +182,7 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 		cfg.ZFSBin = "zfs"
 	}
 
-	snapsOut, err := r.Output(ctx, cfg.ZFSBin, "list", "-Hp", "-t", "snapshot", "-r", "-o", "name,creation", cfg.RootDataset)
+	snapsOut, err := r.Output(ctx, cfg.ZFSBin, "list", "-Hp", "-t", "snapshot", "-r", "-o", "name,creation", "--", cfg.RootDataset)
 	if err != nil {
 		return stats, fmt.Errorf("zfs list snapshots: %w (%s)", err, strings.TrimSpace(string(snapsOut)))
 	}
@@ -185,12 +192,15 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 		return stats, nil
 	}
 
-	heldAtMap, err := queryHeldSnapshots(ctx, r, cfg.ZFSBin, cfg.HoldTag, snaps)
+	heldAtMap, vanished, err := queryHeldSnapshotsWithVanished(ctx, r, cfg.ZFSBin, cfg.HoldTag, snaps)
 	if err != nil {
 		return stats, err
 	}
 
 	for _, snap := range snaps {
+		if vanished[snap.Name] {
+			continue
+		}
 		heldAt, isHeld := heldAtMap[snap.Name]
 		if !isHeld {
 			if cfg.DryRun {
@@ -198,7 +208,7 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 				stats.Held++
 				continue
 			}
-			out, err := r.Output(ctx, cfg.ZFSBin, "hold", cfg.HoldTag, snap.Name)
+			out, err := r.Output(ctx, cfg.ZFSBin, "hold", "--", cfg.HoldTag, snap.Name)
 			if err != nil {
 				// Treat already-held race conditions idempotently.
 				if strings.Contains(string(out), "tag already exists") {
@@ -219,7 +229,11 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 					stats.Released++
 					continue
 				}
-				if out, err := r.Output(ctx, cfg.ZFSBin, "release", cfg.HoldTag, snap.Name); err != nil {
+				if out, err := r.Output(ctx, cfg.ZFSBin, "release", "--", cfg.HoldTag, snap.Name); err != nil {
+					lowerOut := strings.ToLower(string(out))
+					if strings.Contains(lowerOut, "no such tag") || strings.Contains(lowerOut, "does not exist") {
+						continue
+					}
 					logger.Warn("zfs release failed", "snapshot", snap.Name, "err", err, "out", strings.TrimSpace(string(out)))
 					continue
 				}
@@ -231,11 +245,36 @@ func reconcileOnce(ctx context.Context, cfg holdConfig, r zfsRunner, now time.Ti
 	return stats, nil
 }
 
+func parseHoldsOutput(raw, holdTag string, heldAtMap map[string]time.Time) {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) >= 2 && strings.TrimSpace(fields[1]) == holdTag {
+			var heldAt time.Time
+			if len(fields) >= 3 {
+				if ts, err := strconv.ParseInt(strings.TrimSpace(fields[2]), 10, 64); err == nil && ts > 0 {
+					heldAt = time.Unix(ts, 0).UTC()
+				}
+			}
+			heldAtMap[fields[0]] = heldAt
+		}
+	}
+}
+
 // queryHeldSnapshots queries `zfs holds -Hp --` in explicit snapshot batches because
 // OpenZFS requires snapshot names containing '@' rather than a filesystem root,
 // and `-p` outputs the exact Unix epoch timestamp when this server placed the hold.
 func queryHeldSnapshots(ctx context.Context, r zfsRunner, zfsBin, holdTag string, snaps []snapshotInfo) (map[string]time.Time, error) {
+	heldAtMap, _, err := queryHeldSnapshotsWithVanished(ctx, r, zfsBin, holdTag, snaps)
+	return heldAtMap, err
+}
+
+func queryHeldSnapshotsWithVanished(ctx context.Context, r zfsRunner, zfsBin, holdTag string, snaps []snapshotInfo) (map[string]time.Time, map[string]bool, error) {
 	heldAtMap := make(map[string]time.Time)
+	vanished := make(map[string]bool)
 	for i := 0; i < len(snaps); i += holdsBatchSize {
 		end := min(i+holdsBatchSize, len(snaps))
 		args := make([]string, 0, 3+end-i)
@@ -244,34 +283,41 @@ func queryHeldSnapshots(ctx context.Context, r zfsRunner, zfsBin, holdTag string
 			args = append(args, sn.Name)
 		}
 		holdsOut, err := r.Output(ctx, zfsBin, args...)
-		if err != nil {
-			return nil, fmt.Errorf("zfs holds: %w (%s)", err, strings.TrimSpace(string(holdsOut)))
+		if err == nil {
+			parseHoldsOutput(string(holdsOut), holdTag, heldAtMap)
+			continue
 		}
-		for _, line := range strings.Split(string(holdsOut), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 && fields[1] == holdTag {
-				var heldAt time.Time
-				if len(fields) >= 3 {
-					if ts, err := strconv.ParseInt(fields[2], 10, 64); err == nil && ts > 0 {
-						heldAt = time.Unix(ts, 0).UTC()
-					}
+
+		// Batch failure (e.g., 1 snapshot concurrently destroyed between `list` and `holds`):
+		// fall back to per-snapshot queries so unaffected snapshots still receive holds.
+		for _, sn := range snaps[i:end] {
+			singleOut, singleErr := r.Output(ctx, zfsBin, "holds", "-Hp", "--", sn.Name)
+			if singleErr != nil {
+				if strings.Contains(strings.ToLower(string(singleOut)), "does not exist") {
+					vanished[sn.Name] = true
+					continue
 				}
-				heldAtMap[fields[0]] = heldAt
+				return nil, nil, fmt.Errorf("zfs holds: %w (%s)", singleErr, strings.TrimSpace(string(singleOut)))
 			}
+			parseHoldsOutput(string(singleOut), holdTag, heldAtMap)
 		}
 	}
-	return heldAtMap, nil
+	return heldAtMap, vanished, nil
 }
 
 func parseSnapshotList(raw string) []snapshotInfo {
 	var snaps []snapshotInfo
 	for _, line := range strings.Split(raw, "\n") {
-		fields := strings.Fields(line)
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
 		if len(fields) < 2 || !strings.Contains(fields[0], "@") {
 			continue
 		}
 		var createdAt time.Time
-		if ts, err := strconv.ParseInt(fields[1], 10, 64); err == nil && ts > 0 {
+		if ts, err := strconv.ParseInt(strings.TrimSpace(fields[1]), 10, 64); err == nil && ts > 0 {
 			createdAt = time.Unix(ts, 0).UTC()
 		}
 		snaps = append(snaps, snapshotInfo{

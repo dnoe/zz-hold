@@ -80,10 +80,10 @@ func TestReconcileHoldAndReleaseRetention(t *testing.T) {
 	var sawHold, sawRelease, sawBatchHolds bool
 	for _, call := range fz.calls {
 		line := strings.Join(call, " ")
-		if line == "zfs hold zz_immutable tank/backups/alice@new" {
+		if line == "zfs hold -- zz_immutable tank/backups/alice@new" {
 			sawHold = true
 		}
-		if line == "zfs release zz_immutable tank/backups/alice@old" {
+		if line == "zfs release -- zz_immutable tank/backups/alice@old" {
 			sawRelease = true
 		}
 		if strings.HasPrefix(line, "zfs holds -Hp -- tank/backups/alice@old ") {
@@ -137,13 +137,13 @@ func TestReconcileBatchingAndEdgeCases(t *testing.T) {
 			calls = append(calls, strings.Join(c, " "))
 		}
 		joined := strings.Join(calls, "\n")
-		if !strings.Contains(joined, "zfs hold zz_immutable tank/backups/alice@backdated_unheld") {
+		if !strings.Contains(joined, "zfs hold -- zz_immutable tank/backups/alice@backdated_unheld") {
 			t.Fatalf("expected backdated unheld snapshot to be held; calls:\n%s", joined)
 		}
-		if strings.Contains(joined, "release zz_immutable tank/backups/alice@backdated_fresh_hold") {
+		if strings.Contains(joined, "release -- zz_immutable tank/backups/alice@backdated_fresh_hold") {
 			t.Fatalf("released backdated snapshot before server-receipt retention elapsed; calls:\n%s", joined)
 		}
-		if !strings.Contains(joined, "zfs release zz_immutable tank/backups/alice@backdated_expired_hold") {
+		if !strings.Contains(joined, "zfs release -- zz_immutable tank/backups/alice@backdated_expired_hold") {
 			t.Fatalf("expected release once server-receipt retention elapsed; calls:\n%s", joined)
 		}
 	})
@@ -325,4 +325,124 @@ func TestValidateConfigAndCLIAndDaemon(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(out)) != "ok" {
 		t.Fatalf("osZFSRunner failed: out=%q err=%v", string(out), err)
 	}
+}
+
+type fallbackHoldZFS struct {
+	listOut   string
+	calls     [][]string
+	releaseNo bool
+}
+
+func (f *fallbackHoldZFS) Output(_ context.Context, name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, append([]string{name}, args...))
+	if len(args) > 0 {
+		switch args[0] {
+		case "list":
+			return []byte(f.listOut), nil
+		case "holds":
+			// Batch call has > 4 args (`holds -Hp -- s1 s2 ...`): fail because @vanished disappears.
+			if len(args) > 4 {
+				return []byte("cannot open 'tank/backups/space name@vanished': dataset does not exist"), errors.New("exit 1")
+			}
+			snap := args[len(args)-1]
+			if snap == "tank/backups/space name@vanished" {
+				return []byte("cannot open 'tank/backups/space name@vanished': dataset does not exist"), errors.New("exit 1")
+			}
+			if snap == "tank/backups/space name@foreign" {
+				// Space in foreign tag must not spoof "zz_immutable".
+				return []byte(snap + "\tzz_immutable note\t1700000000\n"), nil
+			}
+			return nil, nil
+		case "release":
+			if f.releaseNo {
+				return []byte("cannot release: no such tag"), errors.New("exit 1")
+			}
+		}
+	}
+	return nil, nil
+}
+
+func TestNIT1137TabSplitVanishedSnapshotFallbackTimeoutAndNoSuchTag(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	ts := strconv.FormatInt(now.Add(-time.Hour).Unix(), 10)
+
+	// 1. Strict tab splitting preserves spaces in snapshot names & ignores "zz_immutable note" foreign tags;
+	// batch holds failure falls back per-snapshot and still holds survivors.
+	fhz := &fallbackHoldZFS{
+		listOut: strings.Join([]string{
+			"tank/backups/space name@vanished\t" + ts,
+			"tank/backups/space name@foreign\t" + ts,
+			"tank/backups/space name@survive\t" + ts,
+		}, "\n") + "\n",
+	}
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	stats, err := reconcileOnce(context.Background(), holdConfig{
+		RootDataset: "tank/backups",
+		HoldTag:     "zz_immutable",
+		ZFSBin:      "zfs",
+	}, fhz, now, logger)
+	if err != nil {
+		t.Fatalf("expected vanished snapshot fallback to succeed, got err=%v", err)
+	}
+	if stats.Scanned != 3 || stats.Held != 2 {
+		t.Fatalf("expected Scanned=3 Held=2 (foreign + survive, not spoofed by space tag), got %+v", stats)
+	}
+	var holdTargets []string
+	for _, c := range fhz.calls {
+		if len(c) >= 5 && c[1] == "hold" && c[2] == "--" {
+			holdTargets = append(holdTargets, c[4])
+		}
+	}
+	if len(holdTargets) != 2 || holdTargets[0] != "tank/backups/space name@foreign" || holdTargets[1] != "tank/backups/space name@survive" {
+		t.Fatalf("unexpected hold targets with spaces/fallback: %+v", holdTargets)
+	}
+
+	// 2. "no such tag" on release is treated idempotently without warning logs.
+	logBuf.Reset()
+	oldTS := strconv.FormatInt(now.Add(-48*time.Hour).Unix(), 10)
+	relRunner := &fallbackHoldZFS{releaseNo: true}
+	_ = relRunner
+	fzNoSuch := &fakeZFS{
+		listOut:    "tank/backups@old\t" + oldTS + "\n",
+		holdsOut:   "tank/backups@old\tzz_immutable\t" + oldTS + "\n",
+		releaseErr: nil,
+	}
+	// Use a runner returning "no such tag" error on release.
+	var relLog bytes.Buffer
+	noTagStats, err := reconcileOnce(context.Background(), holdConfig{
+		RootDataset: "tank/backups",
+		HoldTag:     "zz_immutable",
+		Retention:   time.Hour,
+		ZFSBin:      "zfs",
+	}, noTagReleaseRunner{listOut: fzNoSuch.listOut, holdsOut: fzNoSuch.holdsOut}, now, slog.New(slog.NewTextHandler(&relLog, nil)))
+	if err != nil || noTagStats.Released != 0 || strings.Contains(relLog.String(), "WARN") {
+		t.Fatalf("expected silent idempotent skip on no such tag, stats=%+v err=%v log=%q", noTagStats, err, relLog.String())
+	}
+
+	// 3. osZFSRunner.Output enforces per-command timeout.
+	origTimeout := zfsCmdTimeout
+	zfsCmdTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { zfsCmdTimeout = origTimeout })
+	stallScript := filepath.Join(t.TempDir(), "stall-zfs")
+	_ = os.WriteFile(stallScript, []byte("#!/bin/sh\nsleep 5\n"), 0o755)
+	if _, err := (osZFSRunner{}).Output(context.Background(), stallScript); err == nil {
+		t.Fatal("expected osZFSRunner.Output to fail when command exceeds zfsCmdTimeout")
+	}
+}
+
+type noTagReleaseRunner struct {
+	listOut, holdsOut string
+}
+
+func (n noTagReleaseRunner) Output(_ context.Context, _ string, args ...string) ([]byte, error) {
+	switch args[0] {
+	case "list":
+		return []byte(n.listOut), nil
+	case "holds":
+		return []byte(n.holdsOut), nil
+	case "release":
+		return []byte("cannot release snapshot: no such tag"), errors.New("exit 1")
+	}
+	return nil, nil
 }

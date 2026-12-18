@@ -60,17 +60,17 @@ func TestHoldTagIsolationAndRetentionBoundaries(t *testing.T) {
 	}
 	joined := strings.Join(calls, "\n")
 
-	if !strings.Contains(joined, "zfs hold zz_immutable tank/backups@keep_foreign") {
+	if !strings.Contains(joined, "zfs hold -- zz_immutable tank/backups@keep_foreign") {
 		t.Fatalf("expected zz_immutable placed despite foreign tag; calls:\n%s", joined)
 	}
-	if !strings.Contains(joined, "zfs release zz_immutable tank/backups@release_exact") {
+	if !strings.Contains(joined, "zfs release -- zz_immutable tank/backups@release_exact") {
 		t.Fatalf("expected zz_immutable released at exact boundary; calls:\n%s", joined)
 	}
 	if strings.Contains(joined, "manual_hold") {
 		t.Fatalf("daemon touched foreign hold tag! calls:\n%s", joined)
 	}
 	for _, untouched := range []string{"@keep_boundary", "@future_skew", "@zero_ts", "@bad_ts"} {
-		if strings.Contains(joined, "release zz_immutable tank/backups"+untouched) {
+		if strings.Contains(joined, "release -- zz_immutable tank/backups"+untouched) {
 			t.Fatalf("unexpected release on %s; calls:\n%s", untouched, joined)
 		}
 	}
