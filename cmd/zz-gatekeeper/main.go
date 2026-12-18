@@ -32,6 +32,11 @@ import (
 	"time"
 )
 
+var (
+	version = "dev"
+	commit  = "none"
+)
+
 const defaultLogDir = "/var/lib/zz-hold/receipts"
 
 type probeNotFoundError struct{}
@@ -78,9 +83,14 @@ func runCLI(args []string, envOrigCmd string, stdin io.Reader, stdout, stderr io
 	fs.StringVar(&cfg.ReceiptDir, "receipt-dir", defaultLogDir, "Optional directory to append JSON transfer receipts (empty to log on stderr)")
 	fs.BoolVar(&cfg.AllowSend, "allow-send", true, "Allow read-only zfs send for restores/verifications")
 	fs.StringVar(&cfg.OriginalCmd, "original-cmd", envOrigCmd, "Override SSH_ORIGINAL_COMMAND (useful for dry testing)")
+	showVersion := fs.Bool("version", false, "Print version and exit")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *showVersion {
+		fmt.Fprintf(stdout, "zz-gatekeeper %s (%s)\n", version, commit)
+		return 0
 	}
 
 	receiptDirSet := false

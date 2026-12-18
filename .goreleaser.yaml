@@ -1,0 +1,48 @@
+version: 2
+
+project_name: zz-hold
+
+before:
+  hooks:
+    - go test ./...
+
+builds:
+  - id: zfs-holdd
+    main: ./cmd/zfs-holdd
+    binary: zfs-holdd
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+  - id: zz-gatekeeper
+    main: ./cmd/zz-gatekeeper
+    binary: zz-gatekeeper
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+release:
+  github:
+    owner: dnoe
+    name: zz-hold

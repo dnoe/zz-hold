@@ -25,6 +25,11 @@ import (
 	"time"
 )
 
+var (
+	version = "dev"
+	commit  = "none"
+)
+
 const (
 	holdsBatchSize        = 100
 	defaultZFSCmdTimeout  = 30 * time.Second
@@ -76,9 +81,14 @@ func runCLI(ctx context.Context, args []string, stdout, stderr io.Writer, r zfsR
 	fs.StringVar(&cfg.ZFSBin, "zfs-bin", "zfs", "Path or name of the zfs binary")
 	fs.BoolVar(&cfg.Once, "once", false, "Run a single reconciliation pass and exit")
 	fs.BoolVar(&cfg.DryRun, "dry-run", false, "Log zfs hold/release actions without modifying ZFS state")
+	showVersion := fs.Bool("version", false, "Print version and exit")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *showVersion {
+		fmt.Fprintf(stdout, "zfs-holdd %s (%s)\n", version, commit)
+		return 0
 	}
 
 	logger := slog.New(slog.NewTextHandler(stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
